@@ -1,0 +1,311 @@
+# Controller: SPI → Ethernet gateway (WT32-ETH01)
+
+Controller ini menerima pesan dari device ESP lewat SPI, lalu meneruskannya ke server sebagai HTTP POST melalui Ethernet.
+
+- **Core 0**: Ethernet (EMAC + LAN8720), lwIP, dan task HTTP uplink.
+- **Core 1**: ISR dan task SPI slave yang mengisi queue pesan.
+
+Format pesan antar-device:
+
+```c
+typedef struct {
+    char    device[32];   // nama device, maks 31 karakter + NUL
+    int32_t value;
+    int64_t session_id;
+} link_msg_t;
+```
+
+## Arsitektur
+
+```mermaid
+flowchart LR
+  D[Device ESP<br/>spi_link_master] -- SPI + READY --> S[spi_link_slave<br/>core 1]
+  S -- link_msg_t --> Q[(FreeRTOS queue)]
+  Q --> U[eth_uplink<br/>core 0]
+  U -- HTTP POST JSON --> SRV[Server]
+```
+
+| Komponen | Lokasi | Dipakai di | Fungsi |
+|---|---|---|---|
+| `link_proto` | `components/link_proto` | controller & device | Encode/decode frame, validasi nama device, CRC |
+| `spi_link_slave` | `components/spi_link_slave` | controller | SPI slave + DMA, memasukkan pesan ke queue |
+| `eth_uplink` | `components/eth_uplink` | controller | Ethernet LAN8720 dan pengiriman HTTP POST |
+| `spi_link_master` | `components/spi_link_master` | device | API kirim pesan ke controller |
+
+## Wiring
+
+### SPI controller ↔ device
+
+| Sinyal | Pin WT32-ETH01 | Arah | Pin device |
+|---|---|---|---|
+| MOSI | GPIO15 | device → controller | bebas (diatur di config) |
+| MISO | GPIO4 | controller → device | bebas |
+| SCLK | GPIO14 | device → controller | bebas |
+| CS | GPIO32 | device → controller | bebas |
+| READY | GPIO33 | controller → device | bebas (input, ada interrupt) |
+| GND | GND | — | GND |
+
+Ground kedua board wajib disambung. Kabel SPI sebaiknya pendek (< 20 cm) untuk clock 8 MHz.
+
+### Ethernet (onboard WT32-ETH01, sudah fixed)
+
+| Fungsi | GPIO |
+|---|---|
+| MDC | 23 |
+| MDIO | 18 |
+| RMII clock in (50 MHz) | 0 |
+| Enable oscillator PHY | 16 |
+| Alamat PHY LAN8720 | 1 |
+
+GPIO0 dipakai sebagai input clock RMII. Kalau board gagal masuk mode download, tahan tombol/jumper IO0 ke GND saat reset.
+
+## Protokol SPI
+
+### Alur transaksi
+
+Device bertindak sebagai master dan controller sebagai slave. Setiap transaksi panjangnya tepat **56 byte** dan full-duplex.
+
+```mermaid
+sequenceDiagram
+  participant D as Device (master)
+  participant C as Controller (slave)
+  C->>D: READY = 1 (transaksi siap)
+  D->>C: DATA seq=N (MOSI)
+  C->>D: READY = 0 → proses frame → READY = 1
+  D->>C: POLL seq=N
+  C-->>D: REPLY ack=N status=OK (MISO)
+```
+
+1. Controller menyiapkan transaksi, lalu menaikkan READY.
+2. Device menunggu rising edge READY, kemudian mengirim frame **DATA**.
+3. Controller memvalidasi frame, memasukkannya ke queue, lalu menyiapkan **REPLY** untuk transaksi berikutnya.
+4. Device mengirim frame **POLL** untuk mengambil REPLY tersebut lewat MISO.
+5. Jika REPLY bukan `OK` untuk seq yang sama, device mengulang langkah 2 dengan seq yang sama.
+
+POLL tidak mengubah REPLY yang sedang disiapkan. Seq yang sama dengan seq terakhir yang diterima dibalas `OK` tanpa dimasukkan ke queue lagi, sehingga pengiriman ulang tidak menggandakan pesan.
+
+### Layout frame (little endian)
+
+| Offset | Tipe | Field | Keterangan |
+|---|---|---|---|
+| 0 | u16 | magic | `0x4B4C` ("LK") |
+| 2 | u8 | version | `1` |
+| 3 | u8 | type | 1 = DATA, 2 = POLL, 3 = REPLY |
+| 4 | u16 | seq | DATA/POLL: nomor urut. REPLY: seq yang di-ack |
+| 6 | u8 | status | hanya REPLY (lihat tabel status) |
+| 7 | u8 | reserved | 0 |
+| 8 | char[32] | device | NUL-terminated, sisanya diisi 0 |
+| 40 | i32 | value | |
+| 44 | i64 | session_id | |
+| 52 | u16 | crc | CRC-16/X-25 atas byte 0..51 |
+| 54 | u16 | reserved | 0 |
+
+Pada POLL dan REPLY, payload (byte 8..51) bernilai 0.
+
+### Status REPLY
+
+| Kode | Nama | Arti | Tindakan device |
+|---|---|---|---|
+| 0 | `NONE` | Belum ada DATA yang diproses | ulang |
+| 1 | `OK` | Pesan masuk queue (atau duplikat dari pesan yang sudah diterima) | selesai |
+| 2 | `BAD_CRC` | CRC salah (noise atau wiring) | ulang |
+| 3 | `BAD_FRAME` | Magic/version/type/nama salah, atau transfer kurang dari 56 byte | ulang |
+| 4 | `BUSY` | Queue controller penuh | tunggu 20 ms lalu ulang |
+
+### Aturan nama device
+
+Nama device harus 1–31 karakter ASCII printable (`0x20`–`0x7E`), tanpa `"` dan `\`, karena nama dimasukkan apa adanya ke JSON. Nama yang tidak valid ditolak dengan `ESP_ERR_INVALID_ARG` di device, atau `BAD_FRAME` di controller.
+
+### Parameter SPI
+
+| Parameter | Nilai |
+|---|---|
+| Mode | 0 (harus sama di kedua sisi) |
+| Clock | default 8 MHz, maksimal 10 MHz |
+| DMA | aktif di kedua sisi |
+| Host | `SPI2_HOST` |
+
+## Uplink ke server
+
+Setiap pesan dikirim sebagai:
+
+```http
+POST <CONFIG_CONTROLLER_SERVER_URL>
+Content-Type: application/json
+
+{"device":"sensor1","value":42,"session_id":1732771200123}
+```
+
+Arti `value` bergantung pada device. Untuk device `"game"` (joystick + button), lihat `../controller_slave/README.md#payload-json`.
+
+Perilaku pengiriman:
+
+- Pesan baru dihapus dari queue setelah server membalas **2xx**.
+- Error jaringan atau status non-2xx membuat pesan yang sama dikirim ulang dengan backoff 250 ms ×2 hingga maksimal 10 s. Urutan pesan tetap terjaga.
+- Selama belum mendapat IP (DHCP) atau kabel lepas, pengiriman berhenti dan pesan menumpuk di queue. Kalau queue penuh, device menerima `BUSY`.
+- Koneksi memakai keep-alive, jadi handshake TLS hanya terjadi saat koneksi baru dibuka.
+- Pengiriman bersifat *at-least-once*: jika server sudah memproses pesan tetapi balasannya hilang, pesan akan terkirim lagi. Server sebaiknya melakukan deduplikasi, misalnya dengan `device` + `session_id`.
+
+### HTTPS
+
+Cukup ganti `CONTROLLER_SERVER_URL` ke `https://...`; tidak perlu ubah kode.
+
+- Sertifikat server diverifikasi memakai certificate bundle Mozilla bawaan ESP-IDF (`CONFIG_MBEDTLS_CERTIFICATE_BUNDLE=y`). Server dengan sertifikat dari CA publik (Let's Encrypt, dll.) langsung jalan.
+- Sertifikat **self-signed** atau CA internal tidak lolos verifikasi. Tambahkan CA tersebut lewat `menuconfig → Component config → mbedTLS → Certificate Bundle → Add custom certificates to the default bundle`.
+- Versi TLS: 1.2 aktif, 1.3 mati (default sdkconfig).
+- Verifikasi tanggal sertifikat (`MBEDTLS_HAVE_TIME_DATE`) mati secara default, jadi tidak perlu SNTP.
+- Biaya: handshake pertama ±1–2 s di ESP32, RAM ±40 KB per koneksi, stack task uplink 8192.
+
+### Server uji cepat
+
+```python
+# server.py — python server.py
+from http.server import BaseHTTPRequestHandler, HTTPServer
+import json
+
+class H(BaseHTTPRequestHandler):
+    def do_POST(self):
+        body = self.rfile.read(int(self.headers["Content-Length"]))
+        print(json.loads(body))
+        self.send_response(200)
+        self.end_headers()
+
+HTTPServer(("0.0.0.0", 8080), H).serve_forever()
+```
+
+## Konfigurasi
+
+Jalankan `pio run -e wt32-eth01 -t menuconfig`, lalu buka menu **Controller**:
+
+| Opsi | Default | Fungsi |
+|---|---|---|
+| `CONTROLLER_SERVER_URL` | `http://192.168.1.10:8080/api/messages` | Tujuan POST |
+| `CONTROLLER_MSG_QUEUE_LEN` | 64 | Jumlah pesan yang bisa ditampung saat server/link down |
+
+`sdkconfig.defaults` berisi pengaturan wajib berikut:
+
+```
+CONFIG_LWIP_TCPIP_TASK_AFFINITY_CPU0=y   # lwIP di core 0
+CONFIG_ESP_MAIN_TASK_AFFINITY_CPU0=y     # app_main di core 0 (EMAC task ikut core ini)
+CONFIG_SPI_SLAVE_ISR_IN_IRAM=y
+CONFIG_ESPTOOLPY_FLASHSIZE_4MB=y         # flash WT32-ETH01 = 4 MB
+```
+
+File ini hanya dibaca saat `sdkconfig.wt32-eth01` dibuat. Kalau ada perubahan di `sdkconfig.defaults`, hapus `sdkconfig.wt32-eth01` supaya dibuat ulang. Kalau file itu diubah manual, pastikan nilai di atas tetap ada.
+
+## Build & flash
+
+```sh
+pio run -e wt32-eth01                 # build
+pio run -e wt32-eth01 -t upload       # flash (pakai USB-UART eksternal, IO0 ke GND saat reset)
+pio device monitor -b 115200          # log
+```
+
+Satu-satunya env adalah `wt32-eth01`. `eth_uplink` butuh EMAC internal (ESP32/ESP32-P4); target tanpa EMAC seperti ESP32-S3 gagal build dengan pesan `eth_uplink needs the internal EMAC`.
+
+Log normal saat start:
+
+```
+I eth_uplink: forwarding to http://... on core 0
+I spi_link_slave: listening on host 1 (mosi=15 miso=4 sclk=14 cs=32 ready=33) core 1
+I eth_uplink: link up
+I eth_uplink: got ip 192.168.1.50 gw 192.168.1.1
+```
+
+## API
+
+### Controller
+
+```c
+#include "eth_uplink.h"
+#include "spi_link_slave.h"
+
+void app_main(void)   // berjalan di core 0
+{
+    QueueHandle_t q = xQueueCreate(64, sizeof(link_msg_t));
+
+    eth_uplink_config_t eth = ETH_UPLINK_WT32_ETH01_CONFIG("http://server/api", q);
+    ESP_ERROR_CHECK(eth_uplink_start(&eth));          // wajib dipanggil dari core 0
+
+    spi_link_slave_config_t spi = SPI_LINK_SLAVE_WT32_ETH01_CONFIG(q);
+    ESP_ERROR_CHECK(spi_link_slave_start(&spi));      // task + ISR di core 1
+}
+```
+
+`eth_uplink_config_t`:
+
+| Field | Default WT32 | Keterangan |
+|---|---|---|
+| `url` | — | disalin internal |
+| `in_queue` | — | item berupa `link_msg_t`, consumer tunggal |
+| `core_id` | 0 | harus sama dengan core pemanggil |
+| `task_prio` / `task_stack` | 5 / 8192 | 8192 dibutuhkan untuk handshake TLS (https) |
+| `http_timeout_ms` | 5000 | |
+| `phy_addr`, `phy_power_gpio`, `mdc_gpio`, `mdio_gpio`, `rmii_clk_gpio` | 1, 16, 23, 18, 0 | wiring board |
+
+`spi_link_slave_config_t`:
+
+| Field | Default WT32 | Keterangan |
+|---|---|---|
+| `host` | `SPI2_HOST` | |
+| `gpio_mosi/miso/sclk/cs/ready` | 15/4/14/32/33 | |
+| `mode` | 0 | harus sama dengan master |
+| `out_queue` | — | queue penuh → device menerima `BUSY` |
+| `core_id` | 1 | core untuk task dan ISR SPI |
+| `task_prio` / `task_stack` | 10 / 4096 | |
+
+Kedua fungsi start hanya boleh dipanggil sekali (single instance) dan mengembalikan `ESP_ERR_INVALID_STATE` jika dipanggil ulang.
+
+### Device (ESP master)
+
+Salin `components/link_proto` dan `components/spi_link_master` ke folder `components/` di project device. ESP-IDF akan mendeteksinya otomatis.
+
+```c
+#include "spi_link_master.h"
+
+void app_main(void)
+{
+    spi_link_master_config_t cfg = SPI_LINK_MASTER_DEFAULT_CONFIG();
+    cfg.gpio_mosi  = 23;
+    cfg.gpio_miso  = 19;
+    cfg.gpio_sclk  = 18;
+    cfg.gpio_cs    = 5;
+    cfg.gpio_ready = 4;
+    ESP_ERROR_CHECK(spi_link_master_init(&cfg));
+
+    int64_t session_id = 1;
+    for (int32_t v = 0;; v++) {
+        esp_err_t err = spi_link_send("sensor1", v, session_id, pdMS_TO_TICKS(1000));
+        if (err != ESP_OK) {
+            ESP_LOGW("app", "send failed: %s", esp_err_to_name(err));
+        }
+        vTaskDelay(pdMS_TO_TICKS(500));
+    }
+}
+```
+
+| Fungsi | Return |
+|---|---|
+| `spi_link_master_init(cfg)` | `ESP_OK`; error dari driver SPI/GPIO; `ESP_ERR_INVALID_STATE` jika init dua kali |
+| `spi_link_master_send(msg, timeout)` | `ESP_OK` = controller sudah memasukkan pesan ke queue; `ESP_ERR_TIMEOUT` = READY tidak muncul atau masih `BUSY`/error sampai timeout; `ESP_ERR_INVALID_ARG` = nama device tidak valid |
+| `spi_link_send(device, value, session_id, timeout)` | sama dengan `spi_link_master_send` |
+
+Fungsi send thread-safe (memakai mutex) dan blocking. Satu pesan membutuhkan minimal 2 transaksi SPI (DATA + POLL).
+
+## Batasan
+
+- Satu controller hanya menerima **satu** device master. Untuk banyak device, controller harus menjadi master yang polling tiap device, atau perlu jalur arbitrase tambahan.
+- Queue hanya ada di RAM, jadi pesan yang belum terkirim hilang saat controller reboot.
+- Belum ada pesan balik dari server ke device. REPLY hanya berisi status penerimaan.
+- Server menerima pesan *at-least-once*, jadi deduplikasi dilakukan di sisi server.
+
+## Troubleshooting
+
+| Gejala | Kemungkinan penyebab |
+|---|---|
+| Device selalu `ESP_ERR_TIMEOUT` | READY tidak tersambung, GND belum disambung, controller belum start |
+| Log `rejected, status=2` (BAD_CRC) berulang | Clock terlalu tinggi, kabel terlalu panjang, mode SPI beda |
+| Log `short transfer` | CS dilepas sebelum 56 byte terkirim, atau master mengirim panjang yang salah |
+| Device sering menerima `BUSY` | Server lambat/down; perbesar `CONTROLLER_MSG_QUEUE_LEN` atau cek log `POST ... failed` |
+| Tidak ada `got ip` | Kabel/DHCP; cek log `link up`. Kalau tidak muncul, cek GPIO16 (oscillator PHY) |
+| `eth_uplink_start` gagal "call from core" | Dipanggil dari task di core 1; panggil dari `app_main` dengan `ESP_MAIN_TASK_AFFINITY_CPU0` |

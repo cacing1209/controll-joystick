@@ -1,0 +1,6 @@
+# Keep the whole network stack on core 0; core 1 is reserved for the SPI link.
+CONFIG_LWIP_TCPIP_TASK_AFFINITY_CPU0=y
+CONFIG_ESP_MAIN_TASK_AFFINITY_CPU0=y
+CONFIG_SPI_SLAVE_ISR_IN_IRAM=y
+# WT32-ETH01 has 4 MB flash
+CONFIG_ESPTOOLPY_FLASHSIZE_4MB=y
