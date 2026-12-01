@@ -34,7 +34,7 @@ struct spi_link_master_config_t
         .gpio_cs = -1,                   \
         .gpio_ready = -1,                \
         .mode = SPI_MODE0,               \
-        .clock_hz = 8 * 1000 * 1000,     \
+        .clock_hz = 8 * (1000 * 1000),     \
     }
 
 /* Starts the SPI bus and the ready-line interrupt. ESP_ERR_INVALID_STATE if called twice. */
