@@ -84,7 +84,10 @@ def main():
             if not os.path.isfile(path):
                 ap.error(f"file not found: {os.path.abspath(path)}")
 
-    srv = ThreadingHTTPServer((args.host, args.port), Handler)
+    try:
+        srv = ThreadingHTTPServer((args.host, args.port), Handler)
+    except OSError as e:  # Linux: EADDRINUSE; Windows reports a busy port as WinError 10013
+        ap.error(f"cannot listen on port {args.port} ({e.strerror}); stop the process using it or pick another with --port")
     scheme = "http"
     if args.cert:
         ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
