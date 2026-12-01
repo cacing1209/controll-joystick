@@ -162,7 +162,7 @@ Cukup ganti `CONTROLLER_SERVER_URL` ke `https://...`; tidak perlu ubah kode.
 
 ```sh
 python server/server.py                                        # http://0.0.0.0:8080
-python server/server.py --port 8443 --cert cert.pem --key key.pem   # HTTPS langsung
+python server/server.py --port 8443 --cert fullchain.pem --key privkey.pem   # HTTPS langsung (file sertifikat asli)
 ```
 
 Untuk HTTPS dengan sertifikat CA publik, lebih mudah jalankan mode HTTP di belakang reverse proxy/tunnel (Caddy, nginx, Cloudflare Tunnel) yang memegang sertifikatnya.

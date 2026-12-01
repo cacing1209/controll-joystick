@@ -1,7 +1,7 @@
 """Test receiver for the controller's HTTP POST uplink.
 
     python server.py                                   # http://0.0.0.0:8080
-    python server.py --port 8443 --cert cert.pem --key key.pem   # HTTPS directly
+    python server.py --port 8443 --cert fullchain.pem --key privkey.pem   # HTTPS directly
 
 Endpoint: POST /api/controller/message  body {"device":"...","value":N,"session_id":N}
 Every accepted message is printed and appended to messages.jsonl.
@@ -9,6 +9,7 @@ GET / shows the last messages (for a quick check from a browser).
 """
 import argparse
 import json
+import os
 import ssl
 import threading
 from collections import deque
@@ -76,6 +77,12 @@ def main():
     ap.add_argument("--cert", help="PEM certificate chain (enables HTTPS)")
     ap.add_argument("--key", help="PEM private key")
     args = ap.parse_args()
+    if args.cert or args.key:
+        if not (args.cert and args.key):
+            ap.error("--cert and --key must be given together")
+        for path in (args.cert, args.key):
+            if not os.path.isfile(path):
+                ap.error(f"file not found: {os.path.abspath(path)}")
 
     srv = ThreadingHTTPServer((args.host, args.port), Handler)
     scheme = "http"
