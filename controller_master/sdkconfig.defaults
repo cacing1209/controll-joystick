@@ -6,3 +6,8 @@ CONFIG_SPI_SLAVE_ISR_IN_IRAM=y
 CONFIG_ESPTOOLPY_FLASHSIZE_4MB=y
 # Compile ESP_LOGD in; DEBUG_SYS in src/main.c enables it at runtime
 CONFIG_LOG_MAXIMUM_LEVEL_DEBUG=y
+# TLS handshake speed: ECC is software-only on ESP32; at 160 MHz / -Os the handshake to
+# Let's Encrypt ECDSA chains (ngrok) took > 5 s, tripping the task WDT and the server timeout.
+CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ_240=y
+CONFIG_MBEDTLS_COMPILER_OPTIMIZATION_PERF=y
+CONFIG_MBEDTLS_ECP_FIXED_POINT_OPTIM=y
