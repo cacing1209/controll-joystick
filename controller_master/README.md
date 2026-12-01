@@ -158,20 +158,14 @@ Cukup ganti `CONTROLLER_SERVER_URL` ke `https://...`; tidak perlu ubah kode.
 
 ### Server uji cepat
 
-```python
-# server.py — python server.py
-from http.server import BaseHTTPRequestHandler, HTTPServer
-import json
+`server/server.py` (Python 3, tanpa dependency) menerima `POST /api/controller/message`, mencetak setiap pesan, dan menyimpannya ke `messages.jsonl`. `GET /` menampilkan 50 pesan terakhir.
 
-class H(BaseHTTPRequestHandler):
-    def do_POST(self):
-        body = self.rfile.read(int(self.headers["Content-Length"]))
-        print(json.loads(body))
-        self.send_response(200)
-        self.end_headers()
-
-HTTPServer(("0.0.0.0", 8080), H).serve_forever()
+```sh
+python server/server.py                                        # http://0.0.0.0:8080
+python server/server.py --port 8443 --cert cert.pem --key key.pem   # HTTPS langsung
 ```
+
+Untuk HTTPS dengan sertifikat CA publik, lebih mudah jalankan mode HTTP di belakang reverse proxy/tunnel (Caddy, nginx, Cloudflare Tunnel) yang memegang sertifikatnya.
 
 ## Konfigurasi
 
@@ -211,6 +205,15 @@ I spi_link_slave: listening on host 1 (mosi=15 miso=4 sclk=14 cs=32 ready=33) co
 I eth_uplink: link up
 I eth_uplink: got ip 192.168.1.50 gw 192.168.1.1
 ```
+
+### Debug log
+
+Ubah `#define DEBUG_SYS` di `src/main.c`, build, lalu flash:
+
+- `1`: log `ESP_LOGD` dari `eth_uplink` dan `spi_link_slave` ikut tampil di serial monitor, misalnya `rx seq=... device=...` per pesan SPI dan `POST ... -> 200` per pengiriman.
+- `0`: hanya log INFO/WARN/ERROR.
+
+Log debug bisa tampil karena `sdkconfig.defaults` menyertakan `CONFIG_LOG_MAXIMUM_LEVEL_DEBUG=y`. Kalau opsi ini hilang, `ESP_LOGD` dibuang saat compile dan `DEBUG_SYS 1` tidak menampilkan apa-apa.
 
 ## API
 
