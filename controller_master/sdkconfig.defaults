@@ -1,9 +1,14 @@
 # Keep the whole network stack on core 0; core 1 is reserved for the SPI link.
 CONFIG_LWIP_TCPIP_TASK_AFFINITY_CPU0=y
 CONFIG_ESP_MAIN_TASK_AFFINITY_CPU0=y
+# WiFi backup uplink: driver tasks on core 0 too. Each interface keeps its own DHCP DNS servers so
+# lookups go to the DNS of the interface currently carrying the default route.
+CONFIG_ESP_WIFI_TASK_PINNED_TO_CORE_0=y
+CONFIG_ESP_NETIF_SET_DNS_PER_DEFAULT_NETIF=y
 CONFIG_SPI_SLAVE_ISR_IN_IRAM=y
-# WT32-ETH01 has 4 MB flash
+# WT32-ETH01 has 4 MB flash; WiFi + Ethernet + TLS exceed the default 1 MB app partition.
 CONFIG_ESPTOOLPY_FLASHSIZE_4MB=y
+CONFIG_PARTITION_TABLE_SINGLE_APP_LARGE=y
 # Compile ESP_LOGD in; DEBUG_SYS in src/main.c enables it at runtime
 CONFIG_LOG_MAXIMUM_LEVEL_DEBUG=y
 # TLS handshake speed: ECC is software-only on ESP32; at 160 MHz / -Os the handshake took > 5 s,

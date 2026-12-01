@@ -15,4 +15,31 @@ menu "Controller"
             Buffered messages while the server or link is down. When full the
             SPI slave answers BUSY and the device retries.
 
+    config CONTROLLER_WIFI_SSID
+        string "Default WiFi SSID (backup uplink)"
+        default ""
+        help
+            WiFi network used when the Ethernet link or its DHCP is down, until another
+            network is saved from the web page (NVS wins over this value). Ethernet is
+            always preferred when both are up. Empty = no WiFi uplink until set from the web.
+
+    config CONTROLLER_WIFI_PASSWORD
+        string "Default WiFi password"
+        default ""
+        help
+            Empty for an open network, otherwise 8..63 characters.
+
+    config CONTROLLER_AP_PASSWORD
+        string "Setup AP password"
+        default "controller"
+        help
+            The setup access point "Controller-XXXX" (http://192.168.4.1) comes up when
+            no interface has an IP for 15 s. Empty = open AP, otherwise 8..63 characters.
+
+    config CONTROLLER_WEB_PASSWORD
+        string "Web page password (user admin)"
+        default "admin"
+        help
+            HTTP Basic login for the config page on port 80. Empty = no login.
+
 endmenu

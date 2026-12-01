@@ -1,8 +1,8 @@
-# Controller: SPI → Ethernet gateway (WT32-ETH01)
+# Controller: SPI → Ethernet/WiFi gateway (WT32-ETH01)
 
-Controller ini menerima pesan dari device ESP lewat SPI, lalu meneruskannya ke server sebagai HTTP POST melalui Ethernet.
+Controller ini menerima pesan dari device ESP lewat SPI, lalu meneruskannya ke server sebagai HTTP POST melalui Ethernet, dengan WiFi sebagai cadangan (opsional).
 
-- **Core 0**: Ethernet (EMAC + LAN8720), lwIP, dan task HTTP uplink.
+- **Core 0**: Ethernet (EMAC + LAN8720), WiFi, lwIP, dan task HTTP uplink.
 - **Core 1**: ISR dan task SPI slave yang mengisi queue pesan.
 
 Format pesan antar-device:
@@ -23,13 +23,16 @@ flowchart LR
   S -- link_msg_t --> Q[(FreeRTOS queue)]
   Q --> U[eth_uplink<br/>core 0]
   U -- HTTP POST JSON --> SRV[Server]
+  B[Browser] -- HTTP :80 --> W[web_config<br/>core 0]
+  W -- status / scan / set WiFi --> U
 ```
 
 | Komponen | Lokasi | Dipakai di | Fungsi |
 |---|---|---|---|
 | `link_proto` | `components/link_proto` | controller & device | Encode/decode frame, validasi nama device, CRC |
 | `spi_link_slave` | `components/spi_link_slave` | controller | SPI slave + DMA, memasukkan pesan ke queue |
-| `eth_uplink` | `components/eth_uplink` | controller | Ethernet LAN8720 dan pengiriman HTTP POST |
+| `eth_uplink` | `components/eth_uplink` | controller | Ethernet LAN8720 + WiFi cadangan, dan pengiriman HTTP POST |
+| `web_config` | `components/web_config` | controller | Halaman web konfigurasi WiFi + status di port 80 |
 | `spi_link_master` | `components/spi_link_master` | device | API kirim pesan ke controller |
 
 ## Wiring
@@ -58,6 +61,24 @@ Ground kedua board wajib disambung. Kabel SPI sebaiknya pendek (< 20 cm) untuk c
 | Alamat PHY LAN8720 | 1 |
 
 GPIO0 dipakai sebagai input clock RMII. Kalau board gagal masuk mode download, tahan tombol/jumper IO0 ke GND saat reset.
+
+### WiFi (cadangan) dan halaman web
+
+Atur WiFi lewat browser, mirip Sonoff/Tasmota. Halaman: `http://<ip-controller>/` (login `admin` / `CONTROLLER_WEB_PASSWORD`).
+
+- **Lewat LAN**: buka IP Ethernet controller (cek log `eth got ip`, atau daftar DHCP router).
+- **Tanpa jaringan sama sekali** (kabel lepas dan WiFi belum diatur/gagal) selama 15 s, controller membuka access point `Controller-XXXX` (password `CONTROLLER_AP_PASSWORD`, default `controller`). Sambungkan HP/laptop ke AP itu lalu buka `http://192.168.4.1`. AP mati lagi setelah ada uplink dan tidak ada klien yang tersambung ke AP.
+- Di halaman: lihat status (jalur aktif, IP Ethernet/WiFi, sinyal, server, isi antrian), tekan **Scan jaringan**, pilih SSID, isi password, **Simpan & connect**. Langsung dipakai tanpa reboot dan disimpan di NVS (bertahan setelah reboot/flash ulang firmware). SSID kosong = WiFi station dimatikan.
+- `CONTROLLER_WIFI_SSID`/`CONTROLLER_WIFI_PASSWORD` di menuconfig hanya nilai awal selama belum ada yang disimpan dari web. Untuk kembali ke nilai menuconfig, hapus NVS: `pio run -e wt32-eth01 -t erase` lalu upload ulang.
+
+Pemilihan jalur:
+
+- Ethernet selalu jadi jalur utama: selama Ethernet punya IP, semua trafik ke server lewat Ethernet walaupun WiFi juga tersambung. Socket HTTP diikat (bind) ke interface yang dipilih, jadi tetap benar meskipun Ethernet dan WiFi ada di subnet yang sama.
+- Kabel dicabut atau DHCP Ethernet hilang → trafik otomatis pindah ke WiFi. Kabel tersambung lagi dan dapat IP → kembali ke Ethernet.
+- Setiap ada interface dapat/kehilangan IP, koneksi ke server dibuka ulang lewat jalur yang aktif (ada satu handshake TLS lagi kalau `https`).
+- WiFi tetap tersambung di background walaupun Ethernet aktif, jadi perpindahan tidak menunggu proses connect/DHCP. Power save WiFi dimatikan.
+- DNS memakai server DNS dari interface dengan prioritas tertinggi yang punya IP (`CONFIG_ESP_NETIF_SET_DNS_PER_DEFAULT_NETIF`).
+- Hanya 2.4 GHz (batas ESP32). Kalau AP tidak ketemu atau password salah, controller mencoba ulang dengan jeda 1 s ×2 sampai 30 s; status dan kode reason tampil di halaman web.
 
 ### LED status
 
@@ -162,7 +183,7 @@ Perilaku pengiriman:
 
 - Pesan baru dihapus dari queue setelah server membalas **2xx**.
 - Error jaringan atau status non-2xx membuat pesan yang sama dikirim ulang dengan backoff 250 ms ×2 hingga maksimal 10 s. Urutan pesan tetap terjaga.
-- Selama belum mendapat IP (DHCP) atau kabel lepas, pengiriman berhenti dan pesan menumpuk di queue. Kalau queue penuh, device menerima `BUSY`.
+- Selama tidak ada interface yang punya IP (kabel lepas/DHCP gagal dan WiFi tidak tersambung atau tidak dipakai), pengiriman berhenti dan pesan menumpuk di queue. Kalau queue penuh, device menerima `BUSY`.
 - Koneksi memakai keep-alive, jadi handshake TLS hanya terjadi saat koneksi baru dibuka.
 - Kalau tidak ada pesan selama `probe_interval_ms` (5 s), controller mengirim `GET` ke URL yang sama sebagai cek kesehatan. Balasan apa pun di bawah 500 (server uji membalas 405) dianggap server hidup. Hasil cek ini dan hasil POST terakhir menentukan LED merah.
 - Pengiriman bersifat *at-least-once*: jika server sudah memproses pesan tetapi balasannya hilang, pesan akan terkirim lagi. Server sebaiknya melakukan deduplikasi, misalnya dengan `device` + `session_id`.
@@ -196,6 +217,10 @@ Jalankan `pio run -e wt32-eth01 -t menuconfig`, lalu buka menu **Controller**:
 |---|---|---|
 | `CONTROLLER_SERVER_URL` | `http://192.168.1.10:8080/api/messages` | Tujuan POST |
 | `CONTROLLER_MSG_QUEUE_LEN` | 64 | Jumlah pesan yang bisa ditampung saat server/link down |
+| `CONTROLLER_WIFI_SSID` | kosong | SSID WiFi awal, maks 32 karakter. Diganti oleh yang disimpan dari web |
+| `CONTROLLER_WIFI_PASSWORD` | kosong | Password WiFi awal. Kosong = jaringan terbuka, selain itu 8–63 karakter |
+| `CONTROLLER_AP_PASSWORD` | `controller` | Password AP setup `Controller-XXXX`. Kosong = AP terbuka |
+| `CONTROLLER_WEB_PASSWORD` | `admin` | Password login halaman web (user `admin`). Kosong = tanpa login |
 
 `sdkconfig.defaults` berisi pengaturan wajib berikut:
 
@@ -203,7 +228,10 @@ Jalankan `pio run -e wt32-eth01 -t menuconfig`, lalu buka menu **Controller**:
 CONFIG_LWIP_TCPIP_TASK_AFFINITY_CPU0=y   # lwIP di core 0
 CONFIG_ESP_MAIN_TASK_AFFINITY_CPU0=y     # app_main di core 0 (EMAC task ikut core ini)
 CONFIG_SPI_SLAVE_ISR_IN_IRAM=y
+CONFIG_ESP_WIFI_TASK_PINNED_TO_CORE_0=y  # task WiFi di core 0
+CONFIG_ESP_NETIF_SET_DNS_PER_DEFAULT_NETIF=y   # DNS ikut interface aktif (Ethernet/WiFi)
 CONFIG_ESPTOOLPY_FLASHSIZE_4MB=y         # flash WT32-ETH01 = 4 MB
+CONFIG_PARTITION_TABLE_SINGLE_APP_LARGE=y   # app 1.5 MB: Ethernet + WiFi + TLS > 1 MB default
 ```
 
 File ini hanya dibaca saat `sdkconfig.wt32-eth01` dibuat. Kalau ada perubahan di `sdkconfig.defaults`, hapus `sdkconfig.wt32-eth01` supaya dibuat ulang. Kalau file itu diubah manual, pastikan nilai di atas tetap ada.
@@ -221,10 +249,14 @@ Satu-satunya env adalah `wt32-eth01`. `eth_uplink` butuh EMAC internal (ESP32/ES
 Log normal saat start:
 
 ```
-I eth_uplink: forwarding to http://... on core 0
+I eth_uplink: forwarding to http://... on core 0, wifi "MyWiFi"
+I web_config: web config on port 80 (login admin)
 I spi_link_slave: listening on host 1 (mosi=15 miso=4 sclk=14 cs=32 ready=33) core 1
-I eth_uplink: link up
-I eth_uplink: got ip 192.168.1.50 gw 192.168.1.1
+I eth_uplink: eth link up
+I eth_uplink: eth got ip 192.168.1.50 gw 192.168.1.1
+I eth_uplink: server traffic via ethernet (...)
+I eth_uplink: wifi connected to MyWiFi
+I eth_uplink: wifi got ip 192.168.1.77 gw 192.168.1.1
 ```
 
 ### Debug log
@@ -267,6 +299,8 @@ void app_main(void)   // berjalan di core 0
 | `http_timeout_ms` | 5000 | |
 | `probe_interval_ms` | 5000 | cek kesehatan (`GET`) saat tidak ada pesan selama ini |
 | `phy_addr`, `phy_power_gpio`, `mdc_gpio`, `mdio_gpio`, `rmii_clk_gpio` | 1, 16, 23, 18, 0 | wiring board |
+| `wifi_ssid`, `wifi_password` | `NULL` | WiFi awal selama NVS belum berisi jaringan. Disalin internal |
+| `ap_password` | `NULL` | password AP setup; `NULL`/`""` = AP terbuka |
 
 `spi_link_slave_config_t`:
 
@@ -282,6 +316,10 @@ void app_main(void)   // berjalan di core 0
 Kedua fungsi start hanya boleh dipanggil sekali (single instance) dan mengembalikan `ESP_ERR_INVALID_STATE` jika dipanggil ulang.
 
 Status untuk indikator: `eth_uplink_server_ok()` (komunikasi terakhir dengan server berhasil) dan `spi_link_slave_alive(timeout_ms)` (ada frame valid dalam `timeout_ms`).
+
+Untuk halaman web (dipakai `web_config`): `eth_uplink_get_status(&st)`, `eth_uplink_wifi_scan(list, &n)` (blocking ±2 s), `eth_uplink_set_wifi(ssid, password)` (simpan ke NVS + connect tanpa reboot).
+
+`web_config_start(&(web_config_config_t){.password = "...", .core_id = 0})` dipanggil setelah `eth_uplink_start`. Endpoint: `GET /`, `GET /api/status`, `GET /api/scan`, `POST /api/wifi` (form `ssid`, `password`).
 
 ### Device (ESP master)
 

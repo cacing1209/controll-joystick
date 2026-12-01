@@ -10,6 +10,7 @@
 #include "eth_uplink.h"
 #include "link_proto.h"
 #include "spi_link_slave.h"
+#include "web_config.h"
 
 #define DEBUG_SYS 1
 /* 1 = tanpa SPI: kirim "ping" ke server tiap PING_PERIOD_MS untuk tes uplink (pong = "-> 200" di log). */
@@ -91,7 +92,8 @@ static void ping_task(void *arg)
 #endif
 
 /*
- * Core 0: EMAC rx task, lwIP, HTTP uplink task (app_main runs on core 0, so the EMAC driver pins there).
+ * Core 0: EMAC rx task, WiFi, lwIP, HTTP uplink task, web config server (app_main runs on core 0, so the
+ * EMAC driver pins there).
  * Core 1: SPI slave ISR + receive task, filling the message queue.
  */
 void app_main(void)
@@ -108,7 +110,13 @@ void app_main(void)
     QueueHandle_t msgs = xQueueCreate(CONFIG_CONTROLLER_MSG_QUEUE_LEN, sizeof(link_msg_t));
     ESP_ERROR_CHECK(msgs ? ESP_OK : ESP_ERR_NO_MEM);
     eth_uplink_config_t eth_cfg = ETH_UPLINK_WT32_ETH01_CONFIG(CONFIG_CONTROLLER_SERVER_URL, msgs);
+    eth_cfg.wifi_ssid = CONFIG_CONTROLLER_WIFI_SSID;
+    eth_cfg.wifi_password = CONFIG_CONTROLLER_WIFI_PASSWORD;
+    eth_cfg.ap_password = CONFIG_CONTROLLER_AP_PASSWORD;
     ESP_ERROR_CHECK(eth_uplink_start(&eth_cfg));
+
+    web_config_config_t web_cfg = {.password = CONFIG_CONTROLLER_WEB_PASSWORD, .core_id = 0};
+    ESP_ERROR_CHECK(web_config_start(&web_cfg));
 
 #if PING_PONG
     ESP_ERROR_CHECK(xTaskCreatePinnedToCore(ping_task, "ping", 3072, msgs, 5, NULL, 1) == pdPASS ? ESP_OK

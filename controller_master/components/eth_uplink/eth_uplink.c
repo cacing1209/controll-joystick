@@ -3,7 +3,9 @@
 #include <inttypes.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/socket.h>
 #include "freertos/event_groups.h"
+#include "freertos/semphr.h"
 #include "freertos/task.h"
 #include "driver/gpio.h"
 #include "esp_check.h"
@@ -13,6 +15,10 @@
 #include "esp_http_client.h"
 #include "esp_log.h"
 #include "esp_netif.h"
+#include "esp_timer.h"
+#include "esp_wifi.h"
+#include "nvs.h"
+#include "nvs_flash.h"
 #include "link_proto.h"
 
 #if !CONFIG_ETH_USE_ESP32_EMAC
@@ -21,9 +27,21 @@
 
 static const char *TAG = "eth_uplink";
 
-#define BIT_GOT_IP     BIT0
+#define BIT_ETH_IP     BIT0
+#define BIT_WIFI_IP    BIT1
+#define BIT_ANY_IP     (BIT_ETH_IP | BIT_WIFI_IP)
+#define BIT_NET_CHANGE BIT2 /* an interface gained/lost its IP: rebind the HTTP client */
+#define BIT_STA_DOWN   BIT3 /* station reported a disconnect */
+/* Below Ethernet (50) so the default route (and its DNS) is Ethernet whenever it has an IP. */
+#define WIFI_ROUTE_PRIO 20
 #define BACKOFF_MIN_MS 250
 #define BACKOFF_MAX_MS 10000
+#define RECONNECT_MIN_MS 1000
+/* Failed attempts scan all channels, which stalls the setup AP; back off so it stays usable. */
+#define RECONNECT_MAX_MS 30000
+#define AP_AFTER_NO_IP_S 15
+#define AP_MAX_CLIENTS 2
+#define NVS_NS "uplink"
 /* {"device":"<31>","value":-2147483648,"session_id":-9223372036854775808} */
 #define JSON_MAX       (64 + LINK_DEVICE_MAX_LEN + 11 + 20)
 
@@ -31,17 +49,205 @@ static eth_uplink_config_t s_cfg;
 static EventGroupHandle_t s_events;
 static TaskHandle_t s_task;
 static volatile bool s_server_ok; /* last exchange with the server succeeded */
+static esp_netif_t *s_eth_netif, *s_sta_netif;
+static volatile bool s_eth_link;
+
+/* Station. s_ssid/s_pass change only in eth_uplink_set_wifi, under s_api_lock. */
+static SemaphoreHandle_t s_api_lock;
+static char s_ssid[33], s_pass[64];
+static volatile eth_uplink_wifi_state_t s_wifi_state;
+static volatile uint8_t s_wifi_reason;
+static volatile bool s_hold_reconnect; /* scan or reconfiguration in progress */
+static uint32_t s_reconnect_ms = RECONNECT_MIN_MS;
+static esp_timer_handle_t s_reconnect_timer, s_supervisor_timer;
+
+/* Setup AP, switched only from the supervisor timer. */
+static char s_ap_ssid[33], s_ap_pass[64];
+static volatile bool s_ap_on;
+static volatile int s_ap_clients;
+
+static bool password_valid(const char *pw)
+{
+    size_t n = pw ? strlen(pw) : 0;
+    return n == 0 || (n >= 8 && n <= 63);
+}
+
+static void ip_lost(EventBits_t bit)
+{
+    EventBits_t left = xEventGroupClearBits(s_events, bit) & ~bit;
+    if ((left & BIT_ANY_IP) == 0) {
+        s_server_ok = false;
+    }
+    xEventGroupSetBits(s_events, BIT_NET_CHANGE);
+}
+
+static void sta_connect(void)
+{
+    if (s_hold_reconnect) {
+        return;
+    }
+    if (s_ssid[0] == '\0') {
+        s_wifi_state = ETH_UPLINK_WIFI_OFF;
+        return;
+    }
+    s_wifi_state = ETH_UPLINK_WIFI_CONNECTING;
+    esp_err_t err = esp_wifi_connect();
+    if (err != ESP_OK) {
+        ESP_LOGD(TAG, "wifi connect: %s", esp_err_to_name(err));
+    }
+}
+
+static void reconnect_cb(void *arg)
+{
+    /* Runs in the esp_timer task: the connect may have succeeded after this was scheduled. */
+    if (s_wifi_state != ETH_UPLINK_WIFI_CONNECTED) {
+        sta_connect();
+    }
+}
+
+static void schedule_reconnect(void)
+{
+    if (s_hold_reconnect || s_ssid[0] == '\0') {
+        return;
+    }
+    esp_timer_stop(s_reconnect_timer); /* not running is fine */
+    esp_timer_start_once(s_reconnect_timer, (uint64_t)s_reconnect_ms * 1000);
+    s_reconnect_ms = s_reconnect_ms * 2 > RECONNECT_MAX_MS ? RECONNECT_MAX_MS : s_reconnect_ms * 2;
+}
+
+/* Stop the station (and its retries) so it can be scanned with or reconfigured. */
+static void sta_pause(void)
+{
+    s_hold_reconnect = true;
+    esp_timer_stop(s_reconnect_timer);
+    xEventGroupClearBits(s_events, BIT_STA_DOWN);
+    if (esp_wifi_disconnect() == ESP_OK && s_wifi_state != ETH_UPLINK_WIFI_OFF) {
+        xEventGroupWaitBits(s_events, BIT_STA_DOWN, pdTRUE, pdTRUE, pdMS_TO_TICKS(1000));
+    }
+}
+
+static void sta_resume(void)
+{
+    s_hold_reconnect = false;
+    s_reconnect_ms = RECONNECT_MIN_MS;
+    sta_connect();
+}
+
+static esp_err_t sta_apply_config(void)
+{
+    wifi_config_t c = {0};
+    memcpy(c.sta.ssid, s_ssid, strlen(s_ssid)); /* 32 chars fill the field without NUL: allowed */
+    strcpy((char *)c.sta.password, s_pass);
+    return esp_wifi_set_config(WIFI_IF_STA, &c);
+}
+
+static void ap_set(bool on)
+{
+    if (on == s_ap_on) {
+        return;
+    }
+    if (on) {
+        wifi_config_t c = {
+            .ap = {
+                .ssid_len = (uint8_t)strlen(s_ap_ssid),
+                .max_connection = AP_MAX_CLIENTS,
+                .authmode = s_ap_pass[0] ? WIFI_AUTH_WPA2_PSK : WIFI_AUTH_OPEN,
+            },
+        };
+        memcpy(c.ap.ssid, s_ap_ssid, c.ap.ssid_len);
+        strcpy((char *)c.ap.password, s_ap_pass);
+        esp_err_t err = esp_wifi_set_mode(WIFI_MODE_APSTA);
+        if (err == ESP_OK) {
+            err = esp_wifi_set_config(WIFI_IF_AP, &c);
+        }
+        if (err != ESP_OK) {
+            ESP_LOGE(TAG, "setup AP: %s", esp_err_to_name(err));
+            return;
+        }
+        ESP_LOGW(TAG, "no uplink for %d s: setup AP \"%s\" up, open http://192.168.4.1", AP_AFTER_NO_IP_S, s_ap_ssid);
+    } else {
+        esp_wifi_set_mode(WIFI_MODE_STA);
+        s_ap_clients = 0;
+        ESP_LOGI(TAG, "uplink back: setup AP off");
+    }
+    s_ap_on = on;
+}
+
+/* 1 Hz: setup AP after AP_AFTER_NO_IP_S without any IP, off again once an uplink is back and nobody uses it. */
+static void supervisor_cb(void *arg)
+{
+    static int no_ip_s;
+    if (xEventGroupGetBits(s_events) & BIT_ANY_IP) {
+        no_ip_s = 0;
+        if (s_ap_on && s_ap_clients == 0) {
+            ap_set(false);
+        }
+    } else if (++no_ip_s >= AP_AFTER_NO_IP_S) {
+        ap_set(true);
+    }
+}
 
 static void on_eth_event(void *arg, esp_event_base_t base, int32_t id, void *data)
 {
     switch (id) {
     case ETHERNET_EVENT_CONNECTED:
-        ESP_LOGI(TAG, "link up");
+        ESP_LOGI(TAG, "eth link up");
+        s_eth_link = true;
         break;
     case ETHERNET_EVENT_DISCONNECTED:
-        ESP_LOGW(TAG, "link down");
-        xEventGroupClearBits(s_events, BIT_GOT_IP);
-        s_server_ok = false;
+        ESP_LOGW(TAG, "eth link down");
+        s_eth_link = false;
+        ip_lost(BIT_ETH_IP);
+        break;
+    default:
+        break;
+    }
+}
+
+static void on_wifi_event(void *arg, esp_event_base_t base, int32_t id, void *data)
+{
+    switch (id) {
+    case WIFI_EVENT_STA_START:
+        sta_connect();
+        break;
+    case WIFI_EVENT_STA_CONNECTED:
+        ESP_LOGI(TAG, "wifi connected to %s", s_ssid);
+        s_wifi_state = ETH_UPLINK_WIFI_CONNECTED;
+        s_wifi_reason = 0;
+        s_reconnect_ms = RECONNECT_MIN_MS;
+        /* A retry scheduled by an earlier failed attempt would kick this connection. */
+        esp_timer_stop(s_reconnect_timer);
+        break;
+    case WIFI_EVENT_STA_DISCONNECTED: {
+        const wifi_event_sta_disconnected_t *ev = data;
+        bool was_connected = s_wifi_state == ETH_UPLINK_WIFI_CONNECTED;
+        if (was_connected) {
+            ip_lost(BIT_WIFI_IP);
+        }
+        xEventGroupSetBits(s_events, BIT_STA_DOWN);
+        if (s_hold_reconnect) {
+            break; /* our own disconnect: sta_resume reconnects */
+        }
+        s_wifi_state = ETH_UPLINK_WIFI_DISCONNECTED;
+        s_wifi_reason = ev->reason;
+        if (was_connected) {
+            ESP_LOGW(TAG, "wifi disconnected (reason %d), reconnecting", ev->reason);
+        } else {
+            ESP_LOGD(TAG, "wifi connect to %s failed (reason %d), retry in %" PRIu32 " ms", s_ssid, ev->reason,
+                     s_reconnect_ms);
+        }
+        schedule_reconnect();
+        break;
+    }
+    case WIFI_EVENT_AP_STACONNECTED:
+        s_ap_clients++;
+        ESP_LOGI(TAG, "setup AP: client joined (%d)", s_ap_clients);
+        break;
+    case WIFI_EVENT_AP_STADISCONNECTED:
+        if (s_ap_clients > 0) {
+            s_ap_clients--;
+        }
+        ESP_LOGI(TAG, "setup AP: client left (%d)", s_ap_clients);
         break;
     default:
         break;
@@ -50,14 +256,25 @@ static void on_eth_event(void *arg, esp_event_base_t base, int32_t id, void *dat
 
 static void on_ip_event(void *arg, esp_event_base_t base, int32_t id, void *data)
 {
-    if (id == IP_EVENT_ETH_GOT_IP) {
+    switch (id) {
+    case IP_EVENT_ETH_GOT_IP:
+    case IP_EVENT_STA_GOT_IP: {
         const ip_event_got_ip_t *ev = data;
-        ESP_LOGI(TAG, "got ip " IPSTR " gw " IPSTR, IP2STR(&ev->ip_info.ip), IP2STR(&ev->ip_info.gw));
-        xEventGroupSetBits(s_events, BIT_GOT_IP);
-    } else if (id == IP_EVENT_ETH_LOST_IP) {
-        ESP_LOGW(TAG, "lost ip");
-        xEventGroupClearBits(s_events, BIT_GOT_IP);
-        s_server_ok = false;
+        ESP_LOGI(TAG, "%s got ip " IPSTR " gw " IPSTR, id == IP_EVENT_ETH_GOT_IP ? "eth" : "wifi",
+                 IP2STR(&ev->ip_info.ip), IP2STR(&ev->ip_info.gw));
+        xEventGroupSetBits(s_events, (id == IP_EVENT_ETH_GOT_IP ? BIT_ETH_IP : BIT_WIFI_IP) | BIT_NET_CHANGE);
+        break;
+    }
+    case IP_EVENT_ETH_LOST_IP:
+        ESP_LOGW(TAG, "eth lost ip");
+        ip_lost(BIT_ETH_IP);
+        break;
+    case IP_EVENT_STA_LOST_IP:
+        ESP_LOGW(TAG, "wifi lost ip");
+        ip_lost(BIT_WIFI_IP);
+        break;
+    default:
+        break;
     }
 }
 
@@ -100,16 +317,67 @@ static esp_err_t eth_driver_start(void)
         return err;
     }
 
-    ESP_RETURN_ON_ERROR(esp_netif_init(), TAG, "netif init");
-    err = esp_event_loop_create_default();
-    ESP_RETURN_ON_FALSE(err == ESP_OK || err == ESP_ERR_INVALID_STATE, err, TAG, "event loop");
     esp_netif_config_t netif_cfg = ESP_NETIF_DEFAULT_ETH();
-    esp_netif_t *netif = esp_netif_new(&netif_cfg);
-    ESP_RETURN_ON_FALSE(netif, ESP_FAIL, TAG, "netif new");
-    ESP_RETURN_ON_ERROR(esp_netif_attach(netif, esp_eth_new_netif_glue(eth)), TAG, "netif attach");
+    s_eth_netif = esp_netif_new(&netif_cfg);
+    ESP_RETURN_ON_FALSE(s_eth_netif, ESP_FAIL, TAG, "netif new");
+    ESP_RETURN_ON_ERROR(esp_netif_attach(s_eth_netif, esp_eth_new_netif_glue(eth)), TAG, "netif attach");
     ESP_RETURN_ON_ERROR(esp_event_handler_register(ETH_EVENT, ESP_EVENT_ANY_ID, on_eth_event, NULL), TAG, "eth evt");
-    ESP_RETURN_ON_ERROR(esp_event_handler_register(IP_EVENT, ESP_EVENT_ANY_ID, on_ip_event, NULL), TAG, "ip evt");
     return esp_eth_start(eth);
+}
+
+/* Saved network wins over the config default; an empty saved SSID means "station off". */
+static void load_wifi_credentials(void)
+{
+    nvs_handle_t h;
+    if (nvs_open(NVS_NS, NVS_READONLY, &h) == ESP_OK) {
+        size_t n = sizeof(s_ssid);
+        bool found = nvs_get_str(h, "ssid", s_ssid, &n) == ESP_OK;
+        n = sizeof(s_pass);
+        if (!found || nvs_get_str(h, "pass", s_pass, &n) != ESP_OK) {
+            s_pass[0] = '\0';
+        }
+        nvs_close(h);
+        if (found) {
+            ESP_LOGI(TAG, "wifi network from nvs: \"%s\"", s_ssid);
+            return;
+        }
+    }
+    strcpy(s_ssid, s_cfg.wifi_ssid ? s_cfg.wifi_ssid : "");
+    strcpy(s_pass, s_cfg.wifi_password ? s_cfg.wifi_password : "");
+}
+
+/* Station (backup uplink, DHCP, lower route priority) plus the on-demand setup AP. */
+static esp_err_t wifi_start(void)
+{
+    load_wifi_credentials();
+
+    esp_netif_inherent_config_t base = ESP_NETIF_INHERENT_DEFAULT_WIFI_STA();
+    base.route_prio = WIFI_ROUTE_PRIO;
+    s_sta_netif = esp_netif_create_wifi(WIFI_IF_STA, &base);
+    ESP_RETURN_ON_FALSE(s_sta_netif, ESP_FAIL, TAG, "wifi sta netif");
+    ESP_RETURN_ON_FALSE(esp_netif_create_default_wifi_ap(), ESP_FAIL, TAG, "wifi ap netif");
+    wifi_init_config_t init_cfg = WIFI_INIT_CONFIG_DEFAULT();
+    ESP_RETURN_ON_ERROR(esp_wifi_init(&init_cfg), TAG, "wifi init");
+    ESP_RETURN_ON_ERROR(esp_wifi_set_default_wifi_sta_handlers(), TAG, "wifi handlers");
+    ESP_RETURN_ON_ERROR(esp_event_handler_register(WIFI_EVENT, ESP_EVENT_ANY_ID, on_wifi_event, NULL), TAG,
+                        "wifi evt");
+    ESP_RETURN_ON_ERROR(esp_wifi_set_storage(WIFI_STORAGE_RAM), TAG, "wifi storage"); /* we keep our own NVS copy */
+    ESP_RETURN_ON_ERROR(esp_wifi_set_mode(WIFI_MODE_STA), TAG, "wifi mode");
+    ESP_RETURN_ON_ERROR(sta_apply_config(), TAG, "wifi config");
+
+    uint8_t mac[6];
+    ESP_RETURN_ON_ERROR(esp_wifi_get_mac(WIFI_IF_AP, mac), TAG, "ap mac");
+    snprintf(s_ap_ssid, sizeof(s_ap_ssid), "Controller-%02X%02X", mac[4], mac[5]);
+
+    const esp_timer_create_args_t reconnect = {.callback = reconnect_cb, .name = "wifi_retry"};
+    ESP_RETURN_ON_ERROR(esp_timer_create(&reconnect, &s_reconnect_timer), TAG, "timer");
+    const esp_timer_create_args_t supervisor = {.callback = supervisor_cb, .name = "uplink_sup"};
+    ESP_RETURN_ON_ERROR(esp_timer_create(&supervisor, &s_supervisor_timer), TAG, "timer");
+
+    ESP_RETURN_ON_ERROR(esp_wifi_start(), TAG, "wifi start");
+    /* Gateway is mains powered; modem sleep would add up to a beacon interval of latency. */
+    ESP_RETURN_ON_ERROR(esp_wifi_set_ps(WIFI_PS_NONE), TAG, "wifi ps");
+    return esp_timer_start_periodic(s_supervisor_timer, 1000 * 1000);
 }
 
 /* Returns true when the server acknowledged the message with 2xx. */
@@ -164,29 +432,56 @@ static void probe_server(esp_http_client_handle_t http)
     s_server_ok = ok;
 }
 
-static void uplink_task(void *arg)
+/*
+ * HTTP client whose socket is bound to one interface. The default route alone is not enough:
+ * when Ethernet and WiFi share a subnet, lwIP sends LAN destinations out of whichever interface
+ * matches the subnet first, which is WiFi (added last).
+ */
+static esp_http_client_handle_t http_open(eth_uplink_iface_t iface)
 {
+    struct ifreq ifr = {0};
+    esp_netif_get_netif_impl_name(iface == ETH_UPLINK_IF_ETH ? s_eth_netif : s_sta_netif, ifr.ifr_name);
     esp_http_client_config_t http_cfg = {
         .url = s_cfg.url,
         .method = HTTP_METHOD_POST,
         .timeout_ms = s_cfg.http_timeout_ms,
         .keep_alive_enable = true,
         .crt_bundle_attach = esp_crt_bundle_attach,
+        .if_name = &ifr, /* copied by the client */
     };
     esp_http_client_handle_t http = esp_http_client_init(&http_cfg);
-    if (http == NULL) {
-        ESP_LOGE(TAG, "http client init failed");
-        vTaskDelete(NULL);
-        return;
+    if (http) {
+        esp_http_client_set_header(http, "Content-Type", "application/json");
+        ESP_LOGI(TAG, "server traffic via %s (%s)", iface == ETH_UPLINK_IF_ETH ? "ethernet" : "wifi", ifr.ifr_name);
     }
-    esp_http_client_set_header(http, "Content-Type", "application/json");
+    return http;
+}
 
+static void uplink_task(void *arg)
+{
+    esp_http_client_handle_t http = NULL;
     uint32_t backoff_ms = BACKOFF_MIN_MS;
     TickType_t last_contact = xTaskGetTickCount();
     const TickType_t probe_every = pdMS_TO_TICKS(s_cfg.probe_interval_ms);
     link_msg_t msg;
     for (;;) {
-        xEventGroupWaitBits(s_events, BIT_GOT_IP, pdFALSE, pdTRUE, portMAX_DELAY);
+        xEventGroupWaitBits(s_events, BIT_ANY_IP, pdFALSE, pdFALSE, portMAX_DELAY);
+        if ((xEventGroupClearBits(s_events, BIT_NET_CHANGE) & BIT_NET_CHANGE) || http == NULL) {
+            if (http) {
+                esp_http_client_cleanup(http);
+                http = NULL;
+            }
+            EventBits_t bits = xEventGroupGetBits(s_events);
+            if ((bits & BIT_ANY_IP) == 0) {
+                continue;
+            }
+            http = http_open(bits & BIT_ETH_IP ? ETH_UPLINK_IF_ETH : ETH_UPLINK_IF_WIFI);
+            if (http == NULL) {
+                ESP_LOGE(TAG, "http client init failed");
+                vTaskDelay(pdMS_TO_TICKS(1000));
+                continue;
+            }
+        }
         if (xQueuePeek(s_cfg.in_queue, &msg, probe_every) != pdTRUE) {
             if (xTaskGetTickCount() - last_contact >= probe_every) {
                 probe_server(http);
@@ -210,21 +505,158 @@ bool eth_uplink_server_ok(void)
     return s_server_ok;
 }
 
+static uint32_t netif_ip(esp_netif_t *netif, bool has_ip)
+{
+    esp_netif_ip_info_t info;
+    return has_ip && esp_netif_get_ip_info(netif, &info) == ESP_OK ? info.ip.addr : 0;
+}
+
+esp_err_t eth_uplink_get_status(eth_uplink_status_t *out)
+{
+    ESP_RETURN_ON_FALSE(out, ESP_ERR_INVALID_ARG, TAG, "out required");
+    ESP_RETURN_ON_FALSE(s_task, ESP_ERR_INVALID_STATE, TAG, "not started");
+    EventBits_t bits = xEventGroupGetBits(s_events);
+    *out = (eth_uplink_status_t){
+        .active = bits & BIT_ETH_IP ? ETH_UPLINK_IF_ETH : bits & BIT_WIFI_IP ? ETH_UPLINK_IF_WIFI : ETH_UPLINK_IF_NONE,
+        .eth_link = s_eth_link,
+        .eth_ip.addr = netif_ip(s_eth_netif, bits & BIT_ETH_IP),
+        .wifi_state = s_wifi_state,
+        .wifi_reason = s_wifi_reason,
+        .wifi_ip.addr = netif_ip(s_sta_netif, bits & BIT_WIFI_IP),
+        .ap_on = s_ap_on,
+        .ap_clients = s_ap_clients,
+        .server_ok = s_server_ok,
+        .server_url = s_cfg.url,
+        .queued = uxQueueMessagesWaiting(s_cfg.in_queue),
+    };
+    wifi_ap_record_t ap;
+    if (out->wifi_state == ETH_UPLINK_WIFI_CONNECTED && esp_wifi_sta_get_ap_info(&ap) == ESP_OK) {
+        out->wifi_rssi = ap.rssi;
+    }
+    strcpy(out->ap_ssid, s_ap_ssid);
+    xSemaphoreTake(s_api_lock, portMAX_DELAY);
+    strcpy(out->wifi_ssid, s_ssid);
+    xSemaphoreGive(s_api_lock);
+    return ESP_OK;
+}
+
+esp_err_t eth_uplink_wifi_scan(eth_uplink_ap_t *out, uint16_t *count)
+{
+    ESP_RETURN_ON_FALSE(out && count, ESP_ERR_INVALID_ARG, TAG, "out/count required");
+    ESP_RETURN_ON_FALSE(s_task, ESP_ERR_INVALID_STATE, TAG, "not started");
+    if (xSemaphoreTake(s_api_lock, 0) != pdTRUE) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    /* A station that is still trying to connect makes the driver refuse to scan. */
+    bool paused = s_wifi_state != ETH_UPLINK_WIFI_CONNECTED;
+    if (paused) {
+        sta_pause();
+    }
+    wifi_scan_config_t scan_cfg = {0};
+    esp_err_t err = esp_wifi_scan_start(&scan_cfg, true);
+    uint16_t found = 0;
+    wifi_ap_record_t *recs = NULL;
+    if (err == ESP_OK) {
+        esp_wifi_scan_get_ap_num(&found);
+        recs = calloc(found ? found : 1, sizeof(*recs));
+        if (recs == NULL) {
+            esp_wifi_clear_ap_list();
+            err = ESP_ERR_NO_MEM;
+        } else {
+            err = esp_wifi_scan_get_ap_records(&found, recs);
+        }
+    }
+    uint16_t n = 0;
+    for (uint16_t i = 0; err == ESP_OK && i < found && n < *count; i++) {
+        const char *ssid = (const char *)recs[i].ssid;
+        bool dup = ssid[0] == '\0'; /* hidden */
+        for (uint16_t j = 0; j < n && !dup; j++) {
+            dup = strcmp(out[j].ssid, ssid) == 0; /* records come strongest first: keep that one */
+        }
+        if (!dup) {
+            strlcpy(out[n].ssid, ssid, sizeof(out[n].ssid));
+            out[n].rssi = recs[i].rssi;
+            out[n].channel = recs[i].primary;
+            out[n].secure = recs[i].authmode != WIFI_AUTH_OPEN;
+            n++;
+        }
+    }
+    *count = n;
+    free(recs);
+    if (paused) {
+        sta_resume();
+    }
+    xSemaphoreGive(s_api_lock);
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "wifi scan: %s", esp_err_to_name(err));
+    }
+    return err;
+}
+
+esp_err_t eth_uplink_set_wifi(const char *ssid, const char *password)
+{
+    ESP_RETURN_ON_FALSE(ssid && password && strlen(ssid) < sizeof(s_ssid) && password_valid(password),
+                        ESP_ERR_INVALID_ARG, TAG, "ssid max 32 chars, password empty or 8..63 chars");
+    ESP_RETURN_ON_FALSE(s_task, ESP_ERR_INVALID_STATE, TAG, "not started");
+    nvs_handle_t h;
+    ESP_RETURN_ON_ERROR(nvs_open(NVS_NS, NVS_READWRITE, &h), TAG, "nvs open");
+    esp_err_t err = nvs_set_str(h, "ssid", ssid);
+    if (err == ESP_OK) {
+        err = nvs_set_str(h, "pass", password);
+    }
+    if (err == ESP_OK) {
+        err = nvs_commit(h);
+    }
+    nvs_close(h);
+    ESP_RETURN_ON_ERROR(err, TAG, "nvs save");
+
+    xSemaphoreTake(s_api_lock, portMAX_DELAY);
+    sta_pause();
+    strcpy(s_ssid, ssid);
+    strcpy(s_pass, password);
+    err = sta_apply_config();
+    s_wifi_reason = 0;
+    sta_resume();
+    xSemaphoreGive(s_api_lock);
+    ESP_LOGI(TAG, "wifi network set to \"%s\"", ssid);
+    return err;
+}
+
 esp_err_t eth_uplink_start(const eth_uplink_config_t *cfg)
 {
     ESP_RETURN_ON_FALSE(cfg && cfg->url && cfg->in_queue, ESP_ERR_INVALID_ARG, TAG, "url/in_queue required");
+    ESP_RETURN_ON_FALSE(!cfg->wifi_ssid || strlen(cfg->wifi_ssid) < sizeof(s_ssid), ESP_ERR_INVALID_ARG, TAG,
+                        "wifi ssid max 32 chars");
+    ESP_RETURN_ON_FALSE(password_valid(cfg->wifi_password) && password_valid(cfg->ap_password), ESP_ERR_INVALID_ARG,
+                        TAG, "wifi/ap password must be empty or 8..63 chars");
     ESP_RETURN_ON_FALSE(cfg->core_id == xPortGetCoreID(), ESP_ERR_INVALID_STATE, TAG,
                         "call from core %d (EMAC task pins to the installing core)", cfg->core_id);
     ESP_RETURN_ON_FALSE(s_task == NULL, ESP_ERR_INVALID_STATE, TAG, "already started");
 
     s_cfg = *cfg;
     s_cfg.url = strdup(cfg->url);
+    strcpy(s_ap_pass, cfg->ap_password ? cfg->ap_password : "");
     s_events = xEventGroupCreate();
-    ESP_RETURN_ON_FALSE(s_cfg.url && s_events, ESP_ERR_NO_MEM, TAG, "no mem");
+    s_api_lock = xSemaphoreCreateMutex();
+    ESP_RETURN_ON_FALSE(s_cfg.url && s_events && s_api_lock, ESP_ERR_NO_MEM, TAG, "no mem");
+
+    /* NVS holds the saved WiFi network and the radio calibration data. */
+    esp_err_t err = nvs_flash_init();
+    if (err == ESP_ERR_NVS_NO_FREE_PAGES || err == ESP_ERR_NVS_NEW_VERSION_FOUND) {
+        ESP_RETURN_ON_ERROR(nvs_flash_erase(), TAG, "nvs erase");
+        err = nvs_flash_init();
+    }
+    ESP_RETURN_ON_ERROR(err, TAG, "nvs init");
+    ESP_RETURN_ON_ERROR(esp_netif_init(), TAG, "netif init");
+    err = esp_event_loop_create_default();
+    ESP_RETURN_ON_FALSE(err == ESP_OK || err == ESP_ERR_INVALID_STATE, err, TAG, "event loop");
+    ESP_RETURN_ON_ERROR(esp_event_handler_register(IP_EVENT, ESP_EVENT_ANY_ID, on_ip_event, NULL), TAG, "ip evt");
     ESP_RETURN_ON_ERROR(eth_driver_start(), TAG, "ethernet start");
+    ESP_RETURN_ON_ERROR(wifi_start(), TAG, "wifi start");
     ESP_RETURN_ON_FALSE(xTaskCreatePinnedToCore(uplink_task, "eth_uplink", cfg->task_stack, NULL, cfg->task_prio,
                                                 &s_task, cfg->core_id) == pdPASS,
                         ESP_ERR_NO_MEM, TAG, "task create");
-    ESP_LOGI(TAG, "forwarding to %s on core %d", s_cfg.url, cfg->core_id);
+    ESP_LOGI(TAG, "forwarding to %s on core %d, wifi \"%s\"", s_cfg.url, cfg->core_id,
+             s_ssid[0] ? s_ssid : "(none)");
     return ESP_OK;
 }
