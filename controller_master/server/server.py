@@ -60,6 +60,14 @@ class Handler(BaseHTTPRequestHandler):
         self.reply(200, b'{"ok":true}', "application/json")
 
     def do_GET(self):
+        if self.path == PATH:
+            self.send_response(405)
+            self.send_header("Allow", "POST")
+            body = b"this endpoint only accepts POST (JSON); open / to see received messages"
+            self.send_header("Content-Type", "text/plain")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            return self.wfile.write(body)
         if self.path != "/":
             return self.reply(404, b"not found")
         with lock:
