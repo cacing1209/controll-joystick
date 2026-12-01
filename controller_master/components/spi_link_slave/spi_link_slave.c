@@ -17,6 +17,8 @@ static TaskHandle_t s_task;
 static uint8_t *s_rx;
 static uint8_t *s_tx;
 static DRAM_ATTR uint32_t s_ready_gpio;
+static volatile TickType_t s_last_frame; /* tick of the last frame with a valid CRC (DATA or POLL) */
+static volatile bool s_seen_frame;
 
 /* Runs in the SPI ISR (IRAM): gpio_set_level() is not IRAM-safe by default, use the LL call. */
 static void IRAM_ATTR on_post_setup(spi_slave_transaction_t *trans)
@@ -59,6 +61,10 @@ static void slave_task(void *arg)
         link_msg_t msg;
         link_status_t status;
         err = link_decode_request(s_rx, &type, &seq, &msg);
+        if (err == ESP_OK) {
+            s_last_frame = xTaskGetTickCount();
+            s_seen_frame = true;
+        }
         if (err == ESP_ERR_INVALID_CRC) {
             status = LINK_STATUS_BAD_CRC;
         } else if (err != ESP_OK) {
@@ -81,6 +87,11 @@ static void slave_task(void *arg)
         }
         link_encode_reply(s_tx, seq, status);
     }
+}
+
+bool spi_link_slave_alive(uint32_t timeout_ms)
+{
+    return s_seen_frame && (xTaskGetTickCount() - s_last_frame) < pdMS_TO_TICKS(timeout_ms);
 }
 
 esp_err_t spi_link_slave_start(const spi_link_slave_config_t *cfg)

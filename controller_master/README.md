@@ -59,6 +59,24 @@ Ground kedua board wajib disambung. Kabel SPI sebaiknya pendek (< 20 cm) untuk c
 
 GPIO0 dipakai sebagai input clock RMII. Kalau board gagal masuk mode download, tahan tombol/jumper IO0 ke GND saat reset.
 
+### LED status
+
+GPIO36/39 di ESP32 hanya bisa input, jadi LED status dipasang di pin yang bisa output:
+
+| LED | GPIO | Pasang (active low) |
+|---|---|---|
+| Merah (server) | IO2 | 3V3 → LED → resistor 330 Ω → IO2 |
+| Biru (controller_slave) | IO12 | 3V3 → LED → resistor 330 Ω → IO12 |
+
+| LED | Nyala terus | Kedip |
+|---|---|---|
+| Merah | Komunikasi terakhir dengan server berhasil | Server tidak bisa dihubungi, kabel lepas, belum dapat IP, atau belum pernah kontak |
+| Biru | Ada frame SPI valid dalam 2 s terakhir | Device mati, kabel SPI lepas, atau frame rusak terus (`BAD_CRC`/`short transfer`) |
+
+Kecepatan kedip diatur dengan `#define INTERVAL_LED_FLIPFLOP` (ms per toggle) di `src/main.c`. Pin, polaritas, dan batas waktu ada di sebelahnya (`LED_RED_GPIO`, `LED_BLUE_GPIO`, `LED_ACTIVE_LOW`, `SLAVE_TIMEOUT_MS`). Dalam mode `PING_PONG` SPI tidak dijalankan, jadi LED biru selalu kedip.
+
+IO2 dan IO12 adalah pin strapping. Wiring active low di atas aman. Jangan pasang pull-up ke IO12, karena IO12 HIGH saat boot membuat ESP32 gagal start (tegangan flash salah).
+
 ## Protokol SPI
 
 ### Alur transaksi
@@ -83,6 +101,8 @@ sequenceDiagram
 5. Jika REPLY bukan `OK` untuk seq yang sama, device mengulang langkah 2 dengan seq yang sama.
 
 POLL tidak mengubah REPLY yang sedang disiapkan. Seq yang sama dengan seq terakhir yang diterima dibalas `OK` tanpa dimasukkan ke queue lagi, sehingga pengiriman ulang tidak menggandakan pesan.
+
+Saat tidak ada pesan, device mengirim satu POLL tiap 500 ms sebagai heartbeat (`spi_link_master_heartbeat`). Heartbeat tidak menghasilkan pesan ke server, hanya membuat LED biru controller tetap nyala.
 
 ### Layout frame (little endian)
 
@@ -144,6 +164,7 @@ Perilaku pengiriman:
 - Error jaringan atau status non-2xx membuat pesan yang sama dikirim ulang dengan backoff 250 ms ×2 hingga maksimal 10 s. Urutan pesan tetap terjaga.
 - Selama belum mendapat IP (DHCP) atau kabel lepas, pengiriman berhenti dan pesan menumpuk di queue. Kalau queue penuh, device menerima `BUSY`.
 - Koneksi memakai keep-alive, jadi handshake TLS hanya terjadi saat koneksi baru dibuka.
+- Kalau tidak ada pesan selama `probe_interval_ms` (5 s), controller mengirim `GET` ke URL yang sama sebagai cek kesehatan. Balasan apa pun di bawah 500 (server uji membalas 405) dianggap server hidup. Hasil cek ini dan hasil POST terakhir menentukan LED merah.
 - Pengiriman bersifat *at-least-once*: jika server sudah memproses pesan tetapi balasannya hilang, pesan akan terkirim lagi. Server sebaiknya melakukan deduplikasi, misalnya dengan `device` + `session_id`.
 
 ### HTTPS
@@ -244,6 +265,7 @@ void app_main(void)   // berjalan di core 0
 | `core_id` | 0 | harus sama dengan core pemanggil |
 | `task_prio` / `task_stack` | 5 / 8192 | 8192 dibutuhkan untuk handshake TLS (https) |
 | `http_timeout_ms` | 5000 | |
+| `probe_interval_ms` | 5000 | cek kesehatan (`GET`) saat tidak ada pesan selama ini |
 | `phy_addr`, `phy_power_gpio`, `mdc_gpio`, `mdio_gpio`, `rmii_clk_gpio` | 1, 16, 23, 18, 0 | wiring board |
 
 `spi_link_slave_config_t`:
@@ -258,6 +280,8 @@ void app_main(void)   // berjalan di core 0
 | `task_prio` / `task_stack` | 10 / 4096 | |
 
 Kedua fungsi start hanya boleh dipanggil sekali (single instance) dan mengembalikan `ESP_ERR_INVALID_STATE` jika dipanggil ulang.
+
+Status untuk indikator: `eth_uplink_server_ok()` (komunikasi terakhir dengan server berhasil) dan `spi_link_slave_alive(timeout_ms)` (ada frame valid dalam `timeout_ms`).
 
 ### Device (ESP master)
 
@@ -292,6 +316,7 @@ void app_main(void)
 | `spi_link_master_init(cfg)` | `ESP_OK`; error dari driver SPI/GPIO; `ESP_ERR_INVALID_STATE` jika init dua kali |
 | `spi_link_master_send(msg, timeout)` | `ESP_OK` = controller sudah memasukkan pesan ke queue; `ESP_ERR_TIMEOUT` = READY tidak muncul atau masih `BUSY`/error sampai timeout; `ESP_ERR_INVALID_ARG` = nama device tidak valid |
 | `spi_link_send(device, value, session_id, timeout)` | sama dengan `spi_link_master_send` |
+| `spi_link_master_heartbeat(timeout)` | kirim satu POLL tanpa pesan. Panggil tiap ±500 ms saat idle supaya LED biru controller tetap nyala. `ESP_ERR_TIMEOUT` = controller tidak siap |
 
 Fungsi send thread-safe (memakai mutex) dan blocking. Satu pesan membutuhkan minimal 2 transaksi SPI (DATA + POLL).
 
@@ -312,3 +337,5 @@ Fungsi send thread-safe (memakai mutex) dan blocking. Satu pesan membutuhkan min
 | Device sering menerima `BUSY` | Server lambat/down; perbesar `CONTROLLER_MSG_QUEUE_LEN` atau cek log `POST ... failed` |
 | Tidak ada `got ip` | Kabel/DHCP; cek log `link up`. Kalau tidak muncul, cek GPIO16 (oscillator PHY) |
 | `eth_uplink_start` gagal "call from core" | Dipanggil dari task di core 1; panggil dari `app_main` dengan `ESP_MAIN_TASK_AFFINITY_CPU0` |
+| LED merah kedip padahal POST `-> 200` | Cek `probe_interval_ms`: server membalas `GET` dengan 5xx (tunnel tanpa backend). Kalau pakai server sendiri, pastikan `GET` ke URL tidak 5xx |
+| LED biru kedip padahal device jalan | Firmware device belum memanggil `spi_link_master_heartbeat`, atau frame rusak (cek `BAD_CRC`/`short transfer`) |

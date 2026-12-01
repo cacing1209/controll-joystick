@@ -124,6 +124,25 @@ esp_err_t spi_link_send(const char *device, int32_t value, int64_t session_id, u
     return spi_link_master_send(&msg, timeout_ms);
 }
 
+esp_err_t spi_link_master_heartbeat(uint32_t timeout_ms)
+{
+    if (s_spi == nullptr)
+    {
+        return ESP_ERR_INVALID_STATE;
+    }
+    TickType_t timeout = timeout_ms == UINT32_MAX ? portMAX_DELAY : pdMS_TO_TICKS(timeout_ms);
+    TickType_t start = xTaskGetTickCount();
+    if (xSemaphoreTake(s_lock, timeout) != pdTRUE)
+    {
+        return ESP_ERR_TIMEOUT;
+    }
+    /* POLL with the last seq: the controller only refreshes its link-alive timestamp. */
+    link_encode_poll(s_tx, s_seq);
+    esp_err_t err = exchange(start, timeout);
+    xSemaphoreGive(s_lock);
+    return err;
+}
+
 esp_err_t spi_link_master_init(const spi_link_master_config_t *cfg)
 {
     if (cfg == nullptr)

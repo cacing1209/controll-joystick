@@ -49,3 +49,10 @@ esp_err_t spi_link_master_send(const link_msg_t *msg, uint32_t timeout_ms);
 
 /* Convenience wrapper around spi_link_master_send(). */
 esp_err_t spi_link_send(const char *device, int32_t value, int64_t session_id, uint32_t timeout_ms);
+
+/*
+ * Idle keep-alive: one POLL frame, no message is queued. Call every ~500 ms while nothing is sent so
+ * the controller's link LED stays solid (it blinks after 2 s without a valid frame).
+ * ESP_OK: frame exchanged. ESP_ERR_TIMEOUT: controller not ready.
+ */
+esp_err_t spi_link_master_heartbeat(uint32_t timeout_ms);

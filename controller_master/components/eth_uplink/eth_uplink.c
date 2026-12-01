@@ -30,6 +30,7 @@ static const char *TAG = "eth_uplink";
 static eth_uplink_config_t s_cfg;
 static EventGroupHandle_t s_events;
 static TaskHandle_t s_task;
+static volatile bool s_server_ok; /* last exchange with the server succeeded */
 
 static void on_eth_event(void *arg, esp_event_base_t base, int32_t id, void *data)
 {
@@ -40,6 +41,7 @@ static void on_eth_event(void *arg, esp_event_base_t base, int32_t id, void *dat
     case ETHERNET_EVENT_DISCONNECTED:
         ESP_LOGW(TAG, "link down");
         xEventGroupClearBits(s_events, BIT_GOT_IP);
+        s_server_ok = false;
         break;
     default:
         break;
@@ -55,6 +57,7 @@ static void on_ip_event(void *arg, esp_event_base_t base, int32_t id, void *data
     } else if (id == IP_EVENT_ETH_LOST_IP) {
         ESP_LOGW(TAG, "lost ip");
         xEventGroupClearBits(s_events, BIT_GOT_IP);
+        s_server_ok = false;
     }
 }
 
@@ -120,16 +123,45 @@ static bool post_msg(esp_http_client_handle_t http, const link_msg_t *msg)
     if (err != ESP_OK) {
         ESP_LOGW(TAG, "POST %s failed: %s", msg->device, esp_err_to_name(err));
         esp_http_client_close(http);
+        s_server_ok = false;
         return false;
     }
     int status = esp_http_client_get_status_code(http);
     if (status < 200 || status >= 300) {
         ESP_LOGW(TAG, "POST %s -> HTTP %d", msg->device, status);
+        s_server_ok = false;
         return false;
     }
     ESP_LOGD(TAG, "POST %s value=%" PRId32 " session=%" PRId64 " -> %d", msg->device, msg->value,
              msg->session_id, status);
+    s_server_ok = true;
     return true;
+}
+
+/*
+ * Idle health check: GET on the same URL. Any answer below 500 means the server itself replied
+ * (the test server answers 405); 5xx comes from a proxy/tunnel whose backend is down.
+ */
+static void probe_server(esp_http_client_handle_t http)
+{
+    esp_http_client_set_method(http, HTTP_METHOD_GET);
+    esp_http_client_set_post_field(http, NULL, 0);
+    esp_err_t err = esp_http_client_perform(http);
+    int status = err == ESP_OK ? esp_http_client_get_status_code(http) : 0;
+    esp_http_client_set_method(http, HTTP_METHOD_POST);
+    esp_http_client_set_header(http, "Content-Type", "application/json");
+    if (err != ESP_OK) {
+        esp_http_client_close(http);
+    }
+    bool ok = err == ESP_OK && status > 0 && status < 500;
+    if (ok != s_server_ok) {
+        if (ok) {
+            ESP_LOGI(TAG, "server reachable (HTTP %d)", status);
+        } else {
+            ESP_LOGW(TAG, "server unreachable: %s, HTTP %d", esp_err_to_name(err), status);
+        }
+    }
+    s_server_ok = ok;
 }
 
 static void uplink_task(void *arg)
@@ -150,12 +182,19 @@ static void uplink_task(void *arg)
     esp_http_client_set_header(http, "Content-Type", "application/json");
 
     uint32_t backoff_ms = BACKOFF_MIN_MS;
+    TickType_t last_contact = xTaskGetTickCount();
+    const TickType_t probe_every = pdMS_TO_TICKS(s_cfg.probe_interval_ms);
     link_msg_t msg;
     for (;;) {
         xEventGroupWaitBits(s_events, BIT_GOT_IP, pdFALSE, pdTRUE, portMAX_DELAY);
-        if (xQueuePeek(s_cfg.in_queue, &msg, pdMS_TO_TICKS(1000)) != pdTRUE) {
+        if (xQueuePeek(s_cfg.in_queue, &msg, probe_every) != pdTRUE) {
+            if (xTaskGetTickCount() - last_contact >= probe_every) {
+                probe_server(http);
+                last_contact = xTaskGetTickCount();
+            }
             continue;
         }
+        last_contact = xTaskGetTickCount();
         if (post_msg(http, &msg)) {
             xQueueReceive(s_cfg.in_queue, &msg, 0); /* single consumer: same item as peeked */
             backoff_ms = BACKOFF_MIN_MS;
@@ -164,6 +203,11 @@ static void uplink_task(void *arg)
             backoff_ms = backoff_ms * 2 > BACKOFF_MAX_MS ? BACKOFF_MAX_MS : backoff_ms * 2;
         }
     }
+}
+
+bool eth_uplink_server_ok(void)
+{
+    return s_server_ok;
 }
 
 esp_err_t eth_uplink_start(const eth_uplink_config_t *cfg)

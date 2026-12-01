@@ -1,6 +1,8 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "freertos/queue.h"
+#include "driver/gpio.h"
+#include "esp_check.h"
 #include "esp_err.h"
 #include "esp_log.h"
 #include "sdkconfig.h"
@@ -11,8 +13,64 @@
 
 #define DEBUG_SYS 1
 /* 1 = tanpa SPI: kirim "ping" ke server tiap PING_PERIOD_MS untuk tes uplink (pong = "-> 200" di log). */
-#define PING_PONG 1
+#define PING_PONG 0
 #define PING_PERIOD_MS 2000
+
+/*
+ * Status LEDs: nyala terus = normal, kedip tiap INTERVAL_LED_FLIPFLOP ms = putus.
+ *   merah: komunikasi ke server (eth_uplink_server_ok)
+ *   biru : komunikasi ke controller_slave (frame valid dalam SLAVE_TIMEOUT_MS; device kirim heartbeat tiap 500 ms)
+ * GPIO36/39 input-only di ESP32, jadi LED dipasang di IO2/IO12 (active low: 3V3 -> LED -> resistor -> GPIO).
+ */
+#define INTERVAL_LED_FLIPFLOP 250
+#define LED_RED_GPIO 2
+#define LED_BLUE_GPIO 12
+#define LED_ACTIVE_LOW 1
+#define SLAVE_TIMEOUT_MS 2000
+
+static void led_write(int gpio, bool on)
+{
+    gpio_set_level(gpio, on != LED_ACTIVE_LOW);
+}
+
+static void led_task(void *arg)
+{
+    bool phase = false;
+    int last_red = -1, last_blue = -1;
+    for (;;) {
+        phase = !phase;
+#if PING_PONG
+        bool slave_ok = false; /* SPI not started in ping-pong mode */
+#else
+        bool slave_ok = spi_link_slave_alive(SLAVE_TIMEOUT_MS);
+#endif
+        bool server_ok = eth_uplink_server_ok();
+        if (server_ok != last_red) {
+            ESP_LOGI("led", "merah %s", server_ok ? "nyala (server ok)" : "kedip (server putus)");
+            last_red = server_ok;
+        }
+        if (slave_ok != last_blue) {
+            ESP_LOGI("led", "biru %s", slave_ok ? "nyala (slave ok)" : "kedip (slave putus)");
+            last_blue = slave_ok;
+        }
+        led_write(LED_RED_GPIO, server_ok || phase);
+        led_write(LED_BLUE_GPIO, slave_ok || phase);
+        vTaskDelay(pdMS_TO_TICKS(INTERVAL_LED_FLIPFLOP));
+    }
+}
+
+static esp_err_t led_start(void)
+{
+    /* Set the off level before enabling the output so the LEDs don't flash at boot. */
+    led_write(LED_RED_GPIO, false);
+    led_write(LED_BLUE_GPIO, false);
+    gpio_config_t io = {
+        .pin_bit_mask = BIT64(LED_RED_GPIO) | BIT64(LED_BLUE_GPIO),
+        .mode = GPIO_MODE_OUTPUT,
+    };
+    ESP_RETURN_ON_ERROR(gpio_config(&io), "led", "gpio");
+    return xTaskCreatePinnedToCore(led_task, "led", 2048, NULL, 1, NULL, 1) == pdPASS ? ESP_OK : ESP_ERR_NO_MEM;
+}
 
 #if PING_PONG
 static void ping_task(void *arg)
@@ -21,8 +79,9 @@ static void ping_task(void *arg)
     link_msg_t msg = {.device = "ping"};
     for (;;) {
         msg.value++;
+        /* Only the sender side: the pong is "eth_uplink: POST ping ... -> 200". */
         if (xQueueSend(q, &msg, 0) == pdTRUE) {
-            ESP_LOGI("ping", "ping %ld", (long)msg.value);
+            ESP_LOGI("ping", "ping %ld (%u menunggu kirim)", (long)msg.value, (unsigned)uxQueueMessagesWaiting(q));
         } else {
             ESP_LOGW("ping", "ping %ld dropped: queue full (server not answering)", (long)msg.value);
         }
@@ -43,6 +102,8 @@ void app_main(void)
 #if DEBUG_SYS
     esp_log_level_set("spi_link_slave", ESP_LOG_DEBUG);
 #endif
+
+    ESP_ERROR_CHECK(led_start());
 
     QueueHandle_t msgs = xQueueCreate(CONFIG_CONTROLLER_MSG_QUEUE_LEN, sizeof(link_msg_t));
     ESP_ERROR_CHECK(msgs ? ESP_OK : ESP_ERR_NO_MEM);

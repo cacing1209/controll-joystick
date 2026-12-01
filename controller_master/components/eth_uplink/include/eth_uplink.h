@@ -25,6 +25,7 @@ typedef struct {
     UBaseType_t task_prio;
     uint32_t task_stack;
     int http_timeout_ms;
+    uint32_t probe_interval_ms; /* idle health check (GET) when no message was sent for this long */
     /* Board wiring */
     int phy_addr;
     int phy_power_gpio;      /* enables the PHY 50 MHz oscillator, -1 if none */
@@ -42,6 +43,7 @@ typedef struct {
         .task_prio = 5,                                 \
         .task_stack = 8192, /* TLS handshake */        \
         .http_timeout_ms = 5000,                        \
+        .probe_interval_ms = 5000,                      \
         .phy_addr = 1,                                  \
         .phy_power_gpio = 16,                           \
         .mdc_gpio = 23,                                 \
@@ -54,6 +56,12 @@ typedef struct {
  * installing core. Initializes esp_netif and the default event loop. Single instance.
  */
 esp_err_t eth_uplink_start(const eth_uplink_config_t *cfg);
+
+/*
+ * true when the last exchange with the server succeeded: a POST got 2xx, or the idle probe got
+ * any answer below 500. false before the first exchange, after a failure and while the link/IP is down.
+ */
+bool eth_uplink_server_ok(void);
 
 #ifdef __cplusplus
 }

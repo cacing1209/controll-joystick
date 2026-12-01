@@ -22,12 +22,14 @@
 
 #define POLL_MS 5
 #define SEND_TIMEOUT_MS 200
+#define HEARTBEAT_MS 500 /* idle POLL so the controller's blue LED stays solid */
 
 static Pins_state inputs[5];
 static const int input_bits[5] = {BTN_UP, BTN_DOWN, BTN_LEFT, BTN_RIGHT, BTN_PRESSED};
 
 static int64_t session_id;
 static int sent = -1;
+static uint32_t last_tx_ms;
 
 static int read_buttons()
 {
@@ -73,6 +75,7 @@ void loop()
         if (err == ESP_OK)
         {
             sent = b;
+            last_tx_ms = millis();
             Serial.printf("game: up=%d down=%d left=%d right=%d pressed=%d\n",
                           !!(b & BTN_UP), !!(b & BTN_DOWN), !!(b & BTN_LEFT),
                           !!(b & BTN_RIGHT), !!(b & BTN_PRESSED));
@@ -82,6 +85,12 @@ void loop()
             /* sent unchanged -> retried next loop with the latest state. */
             Serial.printf("game: send failed: %s\n", esp_err_to_name(err));
         }
+    }
+    else if (millis() - last_tx_ms >= HEARTBEAT_MS)
+    {
+        /* Failure is not logged: send failures above already report a missing controller. */
+        spi_link_master_heartbeat(SEND_TIMEOUT_MS);
+        last_tx_ms = millis();
     }
     delay(POLL_MS);
 }

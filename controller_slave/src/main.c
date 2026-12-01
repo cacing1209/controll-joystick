@@ -26,6 +26,7 @@ static const char *TAG = "game";
 
 #define POLL_MS 5
 #define SEND_TIMEOUT_MS 200
+#define HEARTBEAT_MS 500 /* idle POLL so the controller's blue LED stays solid */
 
 static Pins_state inputs[5];
 static const int input_bits[5] = {BTN_UP, BTN_DOWN, BTN_LEFT, BTN_RIGHT, BTN_PRESSED};
@@ -63,6 +64,7 @@ void app_main(void)
     const int64_t session_id = (int64_t)(((uint64_t)esp_random() << 32) | esp_random()) & INT64_MAX;
 
     int sent = -1;
+    TickType_t last_tx = xTaskGetTickCount();
     for (;;)
     {
         int b = read_buttons();
@@ -72,6 +74,7 @@ void app_main(void)
             if (err == ESP_OK)
             {
                 sent = b;
+                last_tx = xTaskGetTickCount();
                 ESP_LOGI(TAG, "up=%d down=%d left=%d right=%d pressed=%d",
                          !!(b & BTN_UP), !!(b & BTN_DOWN), !!(b & BTN_LEFT),
                          !!(b & BTN_RIGHT), !!(b & BTN_PRESSED));
@@ -81,6 +84,12 @@ void app_main(void)
                 /* sent unchanged -> retried next loop with the latest state. */
                 ESP_LOGW(TAG, "send failed: %s", esp_err_to_name(err));
             }
+        }
+        else if (xTaskGetTickCount() - last_tx >= pdMS_TO_TICKS(HEARTBEAT_MS))
+        {
+            /* Failure is not logged: send failures above already report a missing controller. */
+            spi_link_master_heartbeat(pdMS_TO_TICKS(SEND_TIMEOUT_MS));
+            last_tx = xTaskGetTickCount();
         }
         vTaskDelay(pdMS_TO_TICKS(POLL_MS));
     }

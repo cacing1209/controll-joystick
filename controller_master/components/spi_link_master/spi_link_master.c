@@ -105,6 +105,20 @@ esp_err_t spi_link_send(const char *device, int32_t value, int64_t session_id, T
     return spi_link_master_send(&msg, timeout);
 }
 
+esp_err_t spi_link_master_heartbeat(TickType_t timeout)
+{
+    ESP_RETURN_ON_FALSE(s_dev, ESP_ERR_INVALID_STATE, TAG, "not initialized");
+    TickType_t start = xTaskGetTickCount();
+    if (xSemaphoreTake(s_lock, timeout) != pdTRUE) {
+        return ESP_ERR_TIMEOUT;
+    }
+    /* POLL with the last seq: the controller only refreshes its link-alive timestamp. */
+    link_encode_poll(s_tx, s_seq);
+    esp_err_t err = exchange(start, timeout);
+    xSemaphoreGive(s_lock);
+    return err;
+}
+
 esp_err_t spi_link_master_init(const spi_link_master_config_t *cfg)
 {
     ESP_RETURN_ON_FALSE(cfg, ESP_ERR_INVALID_ARG, TAG, "config required");

@@ -50,6 +50,12 @@ typedef struct {
 /* Initializes the SPI slave and starts the receive task pinned to cfg->core_id. Single instance. */
 esp_err_t spi_link_slave_start(const spi_link_slave_config_t *cfg);
 
+/*
+ * true when a valid frame (DATA or POLL) arrived within the last timeout_ms. The device sends an
+ * idle POLL heartbeat (spi_link_master_heartbeat), so an attached, idle device still counts as alive.
+ */
+bool spi_link_slave_alive(uint32_t timeout_ms);
+
 #ifdef __cplusplus
 }
 #endif
