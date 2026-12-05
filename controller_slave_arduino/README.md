@@ -9,7 +9,8 @@ Versi Arduino dari `../controller_slave` (ESP-IDF). Perilaku, pin, payload JSON,
 | Entry point | `app_main()` | `setup()` / `loop()` |
 | Protokol | `components/link_proto` | `lib/link_proto` (salinan identik) |
 | SPI master | `components/spi_link_master` (driver `spi_master`, DMA) | `lib/spi_link_master` (port ke `SPIClass`, CS dikendalikan manual) |
-| Timeout `spi_link_send` | `TickType_t` | milidetik (`uint32_t`) |
+| Susun JSON | `snprintf` | ArduinoJson (`lib_deps`) |
+| Timeout `spi_link_master_send` | `TickType_t` | milidetik (`uint32_t`) |
 | Log | `ESP_LOGI(TAG, ...)` | `Serial` 115200 baud |
 
 `lib/link_proto` adalah salinan dari `../controller_master/components/link_proto`; jika di sana berubah, salin ulang. `lib/spi_link_master` adalah port manual: perubahan logika retry/handshake di versi ESP-IDF harus diterapkan juga di sini.

@@ -3,7 +3,8 @@
     python server.py                                   # http://0.0.0.0:8080
     python server.py --port 8443 --cert fullchain.pem --key privkey.pem   # HTTPS directly
 
-Endpoint: POST /api/controller/message  body {"device":"...","value":N,"session_id":N}
+Endpoint: POST /api/controller/message  body: any JSON object built by the device, e.g.
+    {"sensor":"temperature","value":28.5,"session":1796268600}
 Every accepted message is printed and appended to messages.jsonl.
 GET / shows the last messages (for a quick check from a browser).
 """
@@ -23,15 +24,6 @@ recent = deque(maxlen=50)
 lock = threading.Lock()
 
 
-def valid(msg):
-    return (
-        isinstance(msg, dict)
-        and isinstance(msg.get("device"), str)
-        and isinstance(msg.get("value"), int)
-        and isinstance(msg.get("session_id"), int)
-    )
-
-
 class Handler(BaseHTTPRequestHandler):
     def reply(self, code, body=b"", ctype="text/plain"):
         self.send_response(code)
@@ -48,15 +40,15 @@ class Handler(BaseHTTPRequestHandler):
             msg = json.loads(self.rfile.read(length))
         except (ValueError, json.JSONDecodeError):
             return self.reply(400, b"bad json")
-        if not valid(msg):
-            return self.reply(400, b"need device(str), value(int), session_id(int)")
+        if not isinstance(msg, dict):
+            return self.reply(400, b"need a JSON object")
 
-        entry = {"time": datetime.now().isoformat(timespec="milliseconds"), "from": self.client_address[0], **msg}
+        entry = {"time": datetime.now().isoformat(timespec="milliseconds"), "from": self.client_address[0], "msg": msg}
         with lock:
             recent.appendleft(entry)
             with open(LOG_FILE, "a", encoding="utf-8") as f:
                 f.write(json.dumps(entry) + "\n")
-        print(f"{entry['time']} {entry['from']:>15}  device={msg['device']} value={msg['value']} session={msg['session_id']}")
+        print(f"{entry['time']} {entry['from']:>15}  {json.dumps(msg)}")
         self.reply(200, b'{"ok":true}', "application/json")
 
     def do_GET(self):

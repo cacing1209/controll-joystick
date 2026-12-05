@@ -51,16 +51,16 @@ static esp_err_t exchange(TickType_t start, TickType_t timeout)
     return ESP_OK;
 }
 
-esp_err_t spi_link_master_send(const link_msg_t *msg, uint32_t timeout_ms)
+esp_err_t spi_link_master_send(const char *payload, size_t len, uint32_t timeout_ms)
 {
     if (s_spi == nullptr)
     {
         log_e("not initialized");
         return ESP_ERR_INVALID_STATE;
     }
-    if (msg == nullptr || !link_device_name_valid(msg->device))
+    if (!link_payload_valid(payload, len))
     {
-        log_e("invalid device");
+        log_e("invalid payload");
         return ESP_ERR_INVALID_ARG;
     }
 
@@ -74,7 +74,7 @@ esp_err_t spi_link_master_send(const link_msg_t *msg, uint32_t timeout_ms)
     esp_err_t err;
     for (;;)
     {
-        link_encode_data(s_tx, seq, msg);
+        link_encode_data(s_tx, seq, payload, len);
         err = exchange(start, timeout);
         if (err != ESP_OK)
         {
@@ -110,18 +110,14 @@ esp_err_t spi_link_master_send(const link_msg_t *msg, uint32_t timeout_ms)
     return err;
 }
 
-esp_err_t spi_link_send(const char *device, int32_t value, int64_t session_id, uint32_t timeout_ms)
+esp_err_t spi_link_send(const char *json, uint32_t timeout_ms)
 {
-    if (!link_device_name_valid(device))
+    if (json == nullptr)
     {
-        log_e("invalid device");
+        log_e("invalid payload");
         return ESP_ERR_INVALID_ARG;
     }
-    link_msg_t msg = {};
-    msg.value = value;
-    msg.session_id = session_id;
-    strlcpy(msg.device, device, sizeof(msg.device));
-    return spi_link_master_send(&msg, timeout_ms);
+    return spi_link_master_send(json, strlen(json), timeout_ms);
 }
 
 esp_err_t spi_link_master_heartbeat(uint32_t timeout_ms)

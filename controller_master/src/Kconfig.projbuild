@@ -4,8 +4,8 @@ menu "Controller"
         string "Server URL for HTTP POST"
         default "http://192.168.1.10:8080/api/messages"
         help
-            Every message received over SPI is POSTed here as
-            {"device":"...","value":N,"session_id":N}.
+            Every message received over SPI is POSTed here; the body is the
+            JSON object built by the device, forwarded unchanged.
 
     config CONTROLLER_MSG_QUEUE_LEN
         int "Message queue length (SPI -> Ethernet)"

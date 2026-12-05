@@ -2,8 +2,8 @@
 
 /*
  * Network uplink: brings up the internal EMAC + RMII PHY and a WiFi station as a backup, then
- * forwards every link_msg_t taken from in_queue to the server as an HTTP POST with a JSON body:
- *   {"device":"<name>","value":<int32>,"session_id":<int64>}
+ * forwards every link_msg_t taken from in_queue to the server as an HTTP POST whose body is the
+ * device's JSON payload, unchanged.
  *
  * Ethernet is preferred: when both interfaces have an IP, traffic uses Ethernet; when the cable
  * or its DHCP is lost, traffic moves to WiFi and back once Ethernet returns. The HTTP socket is

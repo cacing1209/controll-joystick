@@ -77,8 +77,7 @@ static void slave_task(void *arg)
             status = LINK_STATUS_OK;
             have_last = true;
             last_ok_seq = seq;
-            ESP_LOGD(TAG, "rx seq=%u device=%s value=%ld session=%lld", seq, msg.device, (long)msg.value,
-                     (long long)msg.session_id);
+            ESP_LOGD(TAG, "rx seq=%u %s", seq, msg.payload);
         } else {
             status = LINK_STATUS_BUSY;
         }

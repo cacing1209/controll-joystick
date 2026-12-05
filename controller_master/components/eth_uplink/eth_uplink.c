@@ -42,8 +42,6 @@ static const char *TAG = "eth_uplink";
 #define AP_AFTER_NO_IP_S 15
 #define AP_MAX_CLIENTS 2
 #define NVS_NS "uplink"
-/* {"device":"<31>","value":-2147483648,"session_id":-9223372036854775808} */
-#define JSON_MAX       (64 + LINK_DEVICE_MAX_LEN + 11 + 20)
 
 static eth_uplink_config_t s_cfg;
 static EventGroupHandle_t s_events;
@@ -383,25 +381,21 @@ static esp_err_t wifi_start(void)
 /* Returns true when the server acknowledged the message with 2xx. */
 static bool post_msg(esp_http_client_handle_t http, const link_msg_t *msg)
 {
-    char body[JSON_MAX];
-    int len = snprintf(body, sizeof(body), "{\"device\":\"%s\",\"value\":%" PRId32 ",\"session_id\":%" PRId64 "}",
-                       msg->device, msg->value, msg->session_id);
-    esp_http_client_set_post_field(http, body, len);
+    esp_http_client_set_post_field(http, msg->payload, msg->len);
     esp_err_t err = esp_http_client_perform(http);
     if (err != ESP_OK) {
-        ESP_LOGW(TAG, "POST %s failed: %s", msg->device, esp_err_to_name(err));
+        ESP_LOGW(TAG, "POST %s failed: %s", msg->payload, esp_err_to_name(err));
         esp_http_client_close(http);
         s_server_ok = false;
         return false;
     }
     int status = esp_http_client_get_status_code(http);
     if (status < 200 || status >= 300) {
-        ESP_LOGW(TAG, "POST %s -> HTTP %d", msg->device, status);
+        ESP_LOGW(TAG, "POST %s -> HTTP %d", msg->payload, status);
         s_server_ok = false;
         return false;
     }
-    ESP_LOGD(TAG, "POST %s value=%" PRId32 " session=%" PRId64 " -> %d", msg->device, msg->value,
-             msg->session_id, status);
+    ESP_LOGD(TAG, "POST %s -> %d", msg->payload, status);
     s_server_ok = true;
     return true;
 }

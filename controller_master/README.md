@@ -5,22 +5,20 @@ Controller ini menerima pesan dari device ESP lewat SPI, lalu meneruskannya ke s
 - **Core 0**: Ethernet (EMAC + LAN8720), WiFi, lwIP, dan task HTTP uplink.
 - **Core 1**: ISR dan task SPI slave yang mengisi queue pesan.
 
-Format pesan antar-device:
+Isi pesan adalah objek JSON yang disusun oleh device (maks 242 byte), misalnya:
 
-```c
-typedef struct {
-    char    device[32];   // nama device, maks 31 karakter + NUL
-    int32_t value;
-    int64_t session_id;
-} link_msg_t;
+```json
+{"sensor":"temperature","value":28.5,"session":1796268600}
 ```
+
+Controller tidak mengurai atau mengubah JSON tersebut; body POST ke server sama persis dengan yang dikirim device. Field bebas, jadi device baru (sensor, button, dll.) cukup mengubah JSON-nya sendiri.
 
 ## Arsitektur
 
 ```mermaid
 flowchart LR
   D[Device ESP<br/>spi_link_master] -- SPI + READY --> S[spi_link_slave<br/>core 1]
-  S -- link_msg_t --> Q[(FreeRTOS queue)]
+  S -- JSON payload --> Q[(FreeRTOS queue)]
   Q --> U[eth_uplink<br/>core 0]
   U -- HTTP POST JSON --> SRV[Server]
   B[Browser] -- HTTP :80 --> W[web_config<br/>core 0]
@@ -102,7 +100,7 @@ IO2 dan IO12 adalah pin strapping. Wiring active low di atas aman. Jangan pasang
 
 ### Alur transaksi
 
-Device bertindak sebagai master dan controller sebagai slave. Setiap transaksi panjangnya tepat **56 byte** dan full-duplex.
+Device bertindak sebagai master dan controller sebagai slave. Setiap transaksi panjangnya tepat **256 byte** dan full-duplex.
 
 ```mermaid
 sequenceDiagram
@@ -130,18 +128,17 @@ Saat tidak ada pesan, device mengirim satu POLL tiap 500 ms sebagai heartbeat (`
 | Offset | Tipe | Field | Keterangan |
 |---|---|---|---|
 | 0 | u16 | magic | `0x4B4C` ("LK") |
-| 2 | u8 | version | `1` |
+| 2 | u8 | version | `2` |
 | 3 | u8 | type | 1 = DATA, 2 = POLL, 3 = REPLY |
 | 4 | u16 | seq | DATA/POLL: nomor urut. REPLY: seq yang di-ack |
 | 6 | u8 | status | hanya REPLY (lihat tabel status) |
 | 7 | u8 | reserved | 0 |
-| 8 | char[32] | device | NUL-terminated, sisanya diisi 0 |
-| 40 | i32 | value | |
-| 44 | i64 | session_id | |
-| 52 | u16 | crc | CRC-16/X-25 atas byte 0..51 |
-| 54 | u16 | reserved | 0 |
+| 8 | u16 | len | panjang payload (hanya DATA) |
+| 10 | u8[242] | payload | JSON dari device, sisanya diisi 0 |
+| 252 | u16 | crc | CRC-16/X-25 atas byte 0..251 |
+| 254 | u16 | reserved | 0 |
 
-Pada POLL dan REPLY, payload (byte 8..51) bernilai 0.
+Pada POLL dan REPLY, `len` dan payload (byte 8..251) bernilai 0.
 
 ### Status REPLY
 
@@ -150,12 +147,12 @@ Pada POLL dan REPLY, payload (byte 8..51) bernilai 0.
 | 0 | `NONE` | Belum ada DATA yang diproses | ulang |
 | 1 | `OK` | Pesan masuk queue (atau duplikat dari pesan yang sudah diterima) | selesai |
 | 2 | `BAD_CRC` | CRC salah (noise atau wiring) | ulang |
-| 3 | `BAD_FRAME` | Magic/version/type/nama salah, atau transfer kurang dari 56 byte | ulang |
+| 3 | `BAD_FRAME` | Magic/version/type/payload salah, atau transfer kurang dari 256 byte | ulang |
 | 4 | `BUSY` | Queue controller penuh | tunggu 20 ms lalu ulang |
 
-### Aturan nama device
+### Aturan payload
 
-Nama device harus 1–31 karakter ASCII printable (`0x20`–`0x7E`), tanpa `"` dan `\`, karena nama dimasukkan apa adanya ke JSON. Nama yang tidak valid ditolak dengan `ESP_ERR_INVALID_ARG` di device, atau `BAD_FRAME` di controller.
+Payload harus 2–242 byte, diawali `{`, diakhiri `}`, dan tidak mengandung byte NUL (`link_payload_valid`). Hanya framing ini yang dicek; validitas JSON lengkap menjadi tanggung jawab device (server akan membalas 400 untuk JSON rusak, dan controller akan terus mengulang pesan itu). Payload tidak valid ditolak dengan `ESP_ERR_INVALID_ARG` di device, atau `BAD_FRAME` di controller.
 
 ### Parameter SPI
 
@@ -174,10 +171,10 @@ Setiap pesan dikirim sebagai:
 POST <CONFIG_CONTROLLER_SERVER_URL>
 Content-Type: application/json
 
-{"device":"sensor1","value":42,"session_id":1732771200123}
+{"sensor":"temperature","value":28.5,"session":1796268600}
 ```
 
-Arti `value` bergantung pada device. Untuk device `"game"` (joystick + button), lihat `../controller_slave/README.md#payload-json`.
+Body adalah payload dari device apa adanya. Untuk device `"game"` (joystick + button), lihat `../controller_slave/README.md#payload-json`.
 
 Perilaku pengiriman:
 
@@ -186,7 +183,7 @@ Perilaku pengiriman:
 - Selama tidak ada interface yang punya IP (kabel lepas/DHCP gagal dan WiFi tidak tersambung atau tidak dipakai), pengiriman berhenti dan pesan menumpuk di queue. Kalau queue penuh, device menerima `BUSY`.
 - Koneksi memakai keep-alive, jadi handshake TLS hanya terjadi saat koneksi baru dibuka.
 - Kalau tidak ada pesan selama `probe_interval_ms` (5 s), controller mengirim `GET` ke URL yang sama sebagai cek kesehatan. Balasan apa pun di bawah 500 (server uji membalas 405) dianggap server hidup. Hasil cek ini dan hasil POST terakhir menentukan LED merah.
-- Pengiriman bersifat *at-least-once*: jika server sudah memproses pesan tetapi balasannya hilang, pesan akan terkirim lagi. Server sebaiknya melakukan deduplikasi, misalnya dengan `device` + `session_id`.
+- Pengiriman bersifat *at-least-once*: jika server sudah memproses pesan tetapi balasannya hilang, pesan akan terkirim lagi. Server sebaiknya melakukan deduplikasi berdasarkan field dari device (misalnya nomor urut di dalam JSON).
 
 ### HTTPS
 
@@ -293,7 +290,7 @@ void app_main(void)   // berjalan di core 0
 | Field | Default WT32 | Keterangan |
 |---|---|---|
 | `url` | — | disalin internal |
-| `in_queue` | — | item berupa `link_msg_t`, consumer tunggal |
+| `in_queue` | — | item berupa `link_msg_t` (len + payload JSON), consumer tunggal |
 | `core_id` | 0 | harus sama dengan core pemanggil |
 | `task_prio` / `task_stack` | 5 / 8192 | 8192 dibutuhkan untuk handshake TLS (https) |
 | `http_timeout_ms` | 5000 | |
@@ -338,9 +335,10 @@ void app_main(void)
     cfg.gpio_ready = 4;
     ESP_ERROR_CHECK(spi_link_master_init(&cfg));
 
-    int64_t session_id = 1;
-    for (int32_t v = 0;; v++) {
-        esp_err_t err = spi_link_send("sensor1", v, session_id, pdMS_TO_TICKS(1000));
+    char json[LINK_PAYLOAD_MAX + 1];
+    for (int v = 0;; v++) {
+        snprintf(json, sizeof(json), "{\"sensor\":\"temperature\",\"value\":%d.5,\"session\":1}", v);
+        esp_err_t err = spi_link_send(json, pdMS_TO_TICKS(1000));
         if (err != ESP_OK) {
             ESP_LOGW("app", "send failed: %s", esp_err_to_name(err));
         }
@@ -352,8 +350,8 @@ void app_main(void)
 | Fungsi | Return |
 |---|---|
 | `spi_link_master_init(cfg)` | `ESP_OK`; error dari driver SPI/GPIO; `ESP_ERR_INVALID_STATE` jika init dua kali |
-| `spi_link_master_send(msg, timeout)` | `ESP_OK` = controller sudah memasukkan pesan ke queue; `ESP_ERR_TIMEOUT` = READY tidak muncul atau masih `BUSY`/error sampai timeout; `ESP_ERR_INVALID_ARG` = nama device tidak valid |
-| `spi_link_send(device, value, session_id, timeout)` | sama dengan `spi_link_master_send` |
+| `spi_link_master_send(payload, len, timeout)` | `ESP_OK` = controller sudah memasukkan pesan ke queue; `ESP_ERR_TIMEOUT` = READY tidak muncul atau masih `BUSY`/error sampai timeout; `ESP_ERR_INVALID_ARG` = payload tidak valid (lihat aturan payload) |
+| `spi_link_send(json, timeout)` | sama, untuk string JSON NUL-terminated |
 | `spi_link_master_heartbeat(timeout)` | kirim satu POLL tanpa pesan. Panggil tiap ±500 ms saat idle supaya LED biru controller tetap nyala. `ESP_ERR_TIMEOUT` = controller tidak siap |
 
 Fungsi send thread-safe (memakai mutex) dan blocking. Satu pesan membutuhkan minimal 2 transaksi SPI (DATA + POLL).
@@ -371,7 +369,7 @@ Fungsi send thread-safe (memakai mutex) dan blocking. Satu pesan membutuhkan min
 |---|---|
 | Device selalu `ESP_ERR_TIMEOUT` | READY tidak tersambung, GND belum disambung, controller belum start |
 | Log `rejected, status=2` (BAD_CRC) berulang | Clock terlalu tinggi, kabel terlalu panjang, mode SPI beda |
-| Log `short transfer` | CS dilepas sebelum 56 byte terkirim, atau master mengirim panjang yang salah |
+| Log `short transfer` | CS dilepas sebelum 256 byte terkirim, atau master mengirim panjang yang salah |
 | Device sering menerima `BUSY` | Server lambat/down; perbesar `CONTROLLER_MSG_QUEUE_LEN` atau cek log `POST ... failed` |
 | Tidak ada `got ip` | Kabel/DHCP; cek log `link up`. Kalau tidak muncul, cek GPIO16 (oscillator PHY) |
 | `eth_uplink_start` gagal "call from core" | Dipanggil dari task di core 1; panggil dari `app_main` dengan `ESP_MAIN_TASK_AFFINITY_CPU0` |

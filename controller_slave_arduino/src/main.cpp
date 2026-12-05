@@ -1,12 +1,13 @@
 #include <Arduino.h>
+#include <ArduinoJson.h>
 #include <esp_random.h>
 
 #include <comon.h>
 #include "spi_link_master.h"
 
-#define DEVICE_NAME "game"
+#define SENSOR_NAME "game"
 
-/* Status bits in link_msg_t.value; bit set = active. */
+/* Status bits in the JSON "value"; bit set = active. */
 #define BTN_UP (1 << 0)
 #define BTN_DOWN (1 << 1)
 #define BTN_LEFT (1 << 2)
@@ -71,7 +72,14 @@ void loop()
     int b = read_buttons();
     if (b != sent)
     {
-        esp_err_t err = spi_link_send(DEVICE_NAME, b, session_id, SEND_TIMEOUT_MS);
+        /* Body POSTed to the server unchanged: {"sensor":"game","value":17,"session":...} */
+        JsonDocument doc;
+        doc["sensor"] = SENSOR_NAME;
+        doc["value"] = b;
+        doc["session"] = session_id;
+        char json[LINK_PAYLOAD_MAX + 1];
+        size_t len = serializeJson(doc, json, sizeof(json));
+        esp_err_t err = spi_link_master_send(json, len, SEND_TIMEOUT_MS);
         if (err == ESP_OK)
         {
             sent = b;
@@ -82,7 +90,6 @@ void loop()
         }
         else
         {
-            /* sent unchanged -> retried next loop with the latest state. */
             Serial.printf("game: send failed: %s\n", esp_err_to_name(err));
         }
     }

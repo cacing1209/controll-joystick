@@ -9,7 +9,7 @@ flowchart LR
   C -- HTTP POST JSON --> SRV[Server]
 ```
 
-Seluruh isi payload (`device`, `value`, `session_id`) diisi oleh slave. Controller hanya memvalidasi dan meneruskannya tanpa mengubah isi.
+Slave menyusun body JSON sendiri dan mengirimnya lewat SPI. Controller hanya memeriksa framing (`{...}`, maks 242 byte) dan meneruskannya ke server byte demi byte. Untuk menambah/mengganti field cukup ubah string JSON di slave; controller tidak perlu di-flash ulang.
 
 ## Payload JSON
 
@@ -19,14 +19,14 @@ Diterima server dari controller:
 POST <CONFIG_CONTROLLER_SERVER_URL>
 Content-Type: application/json
 
-{"device":"game","value":17,"session_id":4611686018427387904}
+{"sensor":"game","value":17,"session":4611686018427387904}
 ```
 
 | Field | Tipe JSON | Range | Diisi oleh | Arti |
 |---|---|---|---|---|
-| `device` | string | 1–31 char ASCII, tanpa `"` / `\` | slave (`DEVICE_NAME` di `src/main.c`) | Identitas device, saat ini `"game"` |
+| `sensor` | string | bebas | slave (`SENSOR_NAME` di `src/main.c`) | Identitas device, saat ini `"game"` |
 | `value` | integer | 0–31 | slave | Bitmask status tombol (tabel di bawah) |
-| `session_id` | integer | 0 – 9223372036854775807 | slave | Acak, dibuat baru setiap slave boot |
+| `session` | integer | 0 – 9223372036854775807 | slave | Acak, dibuat baru setiap slave boot |
 
 ### `value`: bitmask status
 
@@ -79,10 +79,10 @@ const decode = (v) => ({
 
 ### Catatan untuk server
 
-- **Status bersifat absolut.** Server cukup menyimpan `value` terakhir per `device`. Pesan duplikat (pengiriman *at-least-once* dari controller) aman diproses ulang karena hasilnya sama.
-- **Jangan deduplikasi hanya dengan `device` + `session_id`.** Dalam satu sesi ada banyak pesan dengan `session_id` yang sama, sehingga deduplikasi seperti itu akan membuang semua input setelah yang pertama.
-- **`session_id` berubah = slave reboot.** Reset status game di server saat `session_id` berubah.
-- **Presisi `session_id` di JavaScript:** nilainya bisa melebihi `Number.MAX_SAFE_INTEGER` (2^53−1). Parse sebagai BigInt/string (misalnya `json-bigint`) jika nilainya perlu dibandingkan secara tepat. Python `json` aman.
+- **Status bersifat absolut.** Server cukup menyimpan `value` terakhir per `sensor`. Pesan duplikat (pengiriman *at-least-once* dari controller) aman diproses ulang karena hasilnya sama.
+- **Jangan deduplikasi hanya dengan `sensor` + `session`.** Dalam satu sesi ada banyak pesan dengan `session` yang sama, sehingga deduplikasi seperti itu akan membuang semua input setelah yang pertama.
+- **`session` berubah = slave reboot.** Reset status game di server saat `session` berubah.
+- **Presisi `session` di JavaScript:** nilainya bisa melebihi `Number.MAX_SAFE_INTEGER` (2^53−1). Parse sebagai BigInt/string (misalnya `json-bigint`) jika nilainya perlu dibandingkan secara tepat. Python `json` aman.
 - Urutan pesan dijaga oleh slave → controller → server, jadi pesan yang datang belakangan adalah status terbaru.
 
 ## Wiring

@@ -1,7 +1,7 @@
 #pragma once
 
 /*
- * Controller side of the SPI link: SPI slave that receives link_msg_t frames from an ESP device
+ * Controller side of the SPI link: SPI slave that receives JSON payload frames from an ESP device
  * (SPI master) and pushes them into a FreeRTOS queue.
  *
  * Handshake: gpio_ready goes high when a transaction is armed and low when it completes.

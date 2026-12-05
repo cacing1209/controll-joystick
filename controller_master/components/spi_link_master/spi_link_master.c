@@ -53,10 +53,10 @@ static esp_err_t exchange(TickType_t start, TickType_t timeout)
     return spi_device_transmit(s_dev, &t);
 }
 
-esp_err_t spi_link_master_send(const link_msg_t *msg, TickType_t timeout)
+esp_err_t spi_link_master_send(const char *payload, size_t len, TickType_t timeout)
 {
     ESP_RETURN_ON_FALSE(s_dev, ESP_ERR_INVALID_STATE, TAG, "not initialized");
-    ESP_RETURN_ON_FALSE(msg && link_device_name_valid(msg->device), ESP_ERR_INVALID_ARG, TAG, "invalid device");
+    ESP_RETURN_ON_FALSE(link_payload_valid(payload, len), ESP_ERR_INVALID_ARG, TAG, "invalid payload");
 
     TickType_t start = xTaskGetTickCount();
     if (xSemaphoreTake(s_lock, timeout) != pdTRUE) {
@@ -65,7 +65,7 @@ esp_err_t spi_link_master_send(const link_msg_t *msg, TickType_t timeout)
     uint16_t seq = ++s_seq;
     esp_err_t err;
     for (;;) {
-        link_encode_data(s_tx, seq, msg);
+        link_encode_data(s_tx, seq, payload, len);
         err = exchange(start, timeout);
         if (err != ESP_OK) {
             break;
@@ -97,12 +97,10 @@ esp_err_t spi_link_master_send(const link_msg_t *msg, TickType_t timeout)
     return err;
 }
 
-esp_err_t spi_link_send(const char *device, int32_t value, int64_t session_id, TickType_t timeout)
+esp_err_t spi_link_send(const char *json, TickType_t timeout)
 {
-    link_msg_t msg = {.value = value, .session_id = session_id};
-    ESP_RETURN_ON_FALSE(link_device_name_valid(device), ESP_ERR_INVALID_ARG, TAG, "invalid device");
-    strlcpy(msg.device, device, sizeof(msg.device));
-    return spi_link_master_send(&msg, timeout);
+    ESP_RETURN_ON_FALSE(json, ESP_ERR_INVALID_ARG, TAG, "invalid payload");
+    return spi_link_master_send(json, strlen(json), timeout);
 }
 
 esp_err_t spi_link_master_heartbeat(TickType_t timeout)

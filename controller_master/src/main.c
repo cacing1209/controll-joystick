@@ -1,3 +1,4 @@
+#include <stdio.h>
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "freertos/queue.h"
@@ -13,16 +14,9 @@
 #include "web_config.h"
 
 #define DEBUG_SYS 1
-/* 1 = tanpa SPI: kirim "ping" ke server tiap PING_PERIOD_MS untuk tes uplink (pong = "-> 200" di log). */
 #define PING_PONG 0
 #define PING_PERIOD_MS 2000
 
-/*
- * Status LEDs: nyala terus = normal, kedip tiap INTERVAL_LED_FLIPFLOP ms = putus.
- *   merah: komunikasi ke server (eth_uplink_server_ok)
- *   biru : komunikasi ke controller_slave (frame valid dalam SLAVE_TIMEOUT_MS; device kirim heartbeat tiap 500 ms)
- * GPIO36/39 input-only di ESP32, jadi LED dipasang di IO2/IO12 (active low: 3V3 -> LED -> resistor -> GPIO).
- */
 #define INTERVAL_LED_FLIPFLOP 250
 #define LED_RED_GPIO 2
 #define LED_BLUE_GPIO 12
@@ -77,14 +71,14 @@ static esp_err_t led_start(void)
 static void ping_task(void *arg)
 {
     QueueHandle_t q = arg;
-    link_msg_t msg = {.device = "ping"};
-    for (;;) {
-        msg.value++;
-        /* Only the sender side: the pong is "eth_uplink: POST ping ... -> 200". */
+    link_msg_t msg;
+    for (long n = 1;; n++) {
+        msg.len = (uint16_t)snprintf(msg.payload, sizeof(msg.payload), "{\"sensor\":\"ping\",\"value\":%ld,\"session\":0}", n);
+        /* Only the sender side: the pong is "eth_uplink: POST {...ping...} -> 200". */
         if (xQueueSend(q, &msg, 0) == pdTRUE) {
-            ESP_LOGI("ping", "ping %ld (%u menunggu kirim)", (long)msg.value, (unsigned)uxQueueMessagesWaiting(q));
+            ESP_LOGI("ping", "ping %ld (%u menunggu kirim)", n, (unsigned)uxQueueMessagesWaiting(q));
         } else {
-            ESP_LOGW("ping", "ping %ld dropped: queue full (server not answering)", (long)msg.value);
+            ESP_LOGW("ping", "ping %ld dropped: queue full (server not answering)", n);
         }
         vTaskDelay(pdMS_TO_TICKS(PING_PERIOD_MS));
     }

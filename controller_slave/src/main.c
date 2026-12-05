@@ -1,3 +1,5 @@
+#include <inttypes.h>
+#include <stdio.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
 #include <esp_log.h>
@@ -8,9 +10,9 @@
 
 static const char *TAG = "game";
 
-#define DEVICE_NAME "game"
+#define SENSOR_NAME "game"
 
-/* Status bits in link_msg_t.value; bit set = active. */
+/* Status bits in the JSON "value"; bit set = active. */
 #define BTN_UP (1 << 0)
 #define BTN_DOWN (1 << 1)
 #define BTN_LEFT (1 << 2)
@@ -70,7 +72,11 @@ void app_main(void)
         int b = read_buttons();
         if (b != sent)
         {
-            esp_err_t err = spi_link_send(DEVICE_NAME, b, session_id, pdMS_TO_TICKS(SEND_TIMEOUT_MS));
+            /* Body POSTed to the server unchanged. */
+            char json[LINK_PAYLOAD_MAX + 1];
+            int len = snprintf(json, sizeof(json), "{\"sensor\":\"" SENSOR_NAME "\",\"value\":%d,\"session\":%" PRId64 "}",
+                               b, session_id);
+            esp_err_t err = spi_link_master_send(json, len, pdMS_TO_TICKS(SEND_TIMEOUT_MS));
             if (err == ESP_OK)
             {
                 sent = b;
