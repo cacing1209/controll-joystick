@@ -197,7 +197,7 @@ Cukup ganti `CONTROLLER_SERVER_URL` ke `https://...`; tidak perlu ubah kode.
 
 ### Server uji cepat
 
-`server/server.py` (Python 3, tanpa dependency) menerima `POST /api/controller/message`, mencetak setiap pesan, dan menyimpannya ke `messages.jsonl`. `GET /` menampilkan 50 pesan terakhir.
+`server/server.py` (Python 3, tanpa dependency) menerima `POST /api/controller/message`, mencetak setiap pesan, dan menyimpannya ke `messages.jsonl`. Payload tombol dari slave (`{"b":"u","v":1,"m":"AA:BB:CC:DD:EE:FF","t":"d"}`, lihat `../controller_slave/README.md`) didekode jadi `AA:BB:CC:DD:EE:FF  up=1 (digital)` dan status terakhir disimpan per MAC; JSON lain dicetak apa adanya. `GET /` menampilkan `{"buttons": {mac: {tombol: v}}, "recent": [50 pesan terakhir]}`.
 
 ```sh
 python server/server.py                                        # http://0.0.0.0:8080

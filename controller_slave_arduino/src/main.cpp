@@ -1,6 +1,6 @@
 #include <Arduino.h>
 #include <ArduinoJson.h>
-#include <esp_random.h>
+#include <esp_mac.h>
 
 #include <comon.h>
 #include "spi_link_master.h"
@@ -26,9 +26,11 @@
 static Pins_state inputs[5];
 static const int input_bits[5] = {BTN_UP, BTN_DOWN, BTN_LEFT, BTN_RIGHT, BTN_PRESSED};
 static const char *const input_names[5] = {"up", "down", "left", "right", "pressed"};
+/* Payload codes: u/d/l/r = joystick, a = momentary button (b/c/e reserved for more buttons). */
+static const char *const input_codes[5] = {"u", "d", "l", "r", "a"};
 
-static int64_t session_id;
-static int sent; /* last state the server acknowledged; boot assumes all released */
+static char mac_str[18]; /* "AA:BB:CC:DD:EE:FF", identifies this slave to the server */
+static int sent;         /* last state the server acknowledged; boot assumes all released */
 static uint32_t last_tx_ms;
 
 static int read_buttons()
@@ -62,8 +64,9 @@ void setup()
     cfg.gpio_ready = 4; /* <- controller IO33 */
     ESP_ERROR_CHECK(spi_link_master_init(&cfg));
 
-    /* New session per boot so the server can tell runs apart. */
-    session_id = (int64_t)(((uint64_t)esp_random() << 32) | esp_random()) & INT64_MAX;
+    uint8_t mac[6];
+    ESP_ERROR_CHECK(esp_read_mac(mac, ESP_MAC_WIFI_STA));
+    snprintf(mac_str, sizeof(mac_str), "%02X:%02X:%02X:%02X:%02X:%02X", mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
 }
 
 void loop()
@@ -71,7 +74,7 @@ void loop()
     int b = read_buttons();
     if (b != sent)
     {
-        /* One event per changed button, POSTed unchanged: {"btn":"up","value":true,"session":...} */
+        /* One event per changed button, POSTed unchanged: {"b":"u","v":1,"m":"AA:BB:CC:DD:EE:FF","t":"d"} */
         for (int i = 0; i < 5; i++)
         {
             int bit = input_bits[i];
@@ -79,9 +82,10 @@ void loop()
             {
                 bool on = b & bit;
                 JsonDocument doc;
-                doc["btn"] = input_names[i];
-                doc["value"] = on;
-                doc["session"] = session_id;
+                doc["b"] = input_codes[i];
+                doc["v"] = on ? 1 : 0;
+                doc["m"] = mac_str;
+                doc["t"] = "d";
                 char json[LINK_PAYLOAD_MAX + 1];
                 size_t len = serializeJson(doc, json, sizeof(json));
                 esp_err_t err = spi_link_master_send(json, len, SEND_TIMEOUT_MS);

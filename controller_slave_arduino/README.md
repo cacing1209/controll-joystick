@@ -1,6 +1,6 @@
 # Controller slave: game input (ESP32, Arduino)
 
-Versi Arduino dari `../controller_slave` (ESP-IDF). Perilaku, pin, payload JSON (`{"btn":"up","value":true,"session":...}`), dan protokol SPI sama persis; lihat `../controller_slave/README.md` untuk detail payload dan wiring.
+Versi Arduino dari `../controller_slave` (ESP-IDF). Perilaku, pin, payload JSON, dan protokol SPI sama persis; lihat `../controller_slave/README.md` untuk detail payload dan wiring.
 
 ## Perbedaan dengan versi ESP-IDF
 

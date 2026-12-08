@@ -19,43 +19,43 @@ Diterima server dari controller:
 POST <CONFIG_CONTROLLER_SERVER_URL>
 Content-Type: application/json
 
-{"btn":"up","value":true,"session":4611686018427387904}
+{"b":"u","v":1,"m":"AA:BB:CC:DD:EE:FF","t":"d"}
 ```
 
-| Field | Tipe JSON | Range | Diisi oleh | Arti |
-|---|---|---|---|---|
-| `btn` | string | `up`, `down`, `left`, `right`, `pressed` | slave | Tombol/arah yang berubah |
-| `value` | boolean | `true` / `false` | slave | `true` = ditekan, `false` = dilepas |
-| `session` | integer | 0 – 9223372036854775807 | slave | Acak, dibuat baru setiap slave boot |
+| Key | Arti | Tipe JSON | Nilai |
+|---|---|---|---|
+| `b` | button | string | joystick: `u` (up), `d` (down), `l` (left), `r` (right); tombol momentary: `a` (`b`/`c`/`e` cadangan) |
+| `v` | value | integer | `1` ditekan, `0` dilepas |
+| `m` | MAC address slave (WiFi STA) | string | `AA:BB:CC:DD:EE:FF` |
+| `t` | tipe input | string | `d` digital, `a` analog (saat ini selalu `d`) |
 
-| `btn` | Pin slave |
-|---|---|
-| `up` | GPIO25 |
-| `down` | GPIO26 |
-| `left` | GPIO27 |
-| `right` | GPIO13 |
-| `pressed` | GPIO32 |
+| `b` | Input | Pin slave |
+|---|---|---|
+| `u` | up | GPIO25 |
+| `d` | down | GPIO26 |
+| `l` | left | GPIO27 |
+| `r` | right | GPIO13 |
+| `a` | pressed | GPIO32 |
 
 Contoh: up ditekan lalu dilepas menghasilkan dua pesan:
 
 ```json
-{"btn":"up","value":true,"session":4611686018427387904}
-{"btn":"up","value":false,"session":4611686018427387904}
+{"b":"u","v":1,"m":"AA:BB:CC:DD:EE:FF","t":"d"}
+{"b":"u","v":0,"m":"AA:BB:CC:DD:EE:FF","t":"d"}
 ```
 
 ### Kapan pesan dikirim
 
-- Satu pesan per tombol yang **berubah** (ditekan atau dilepas), bukan periodik. Jika beberapa tombol berubah bersamaan, tiap tombol dikirim sebagai pesan terpisah secara berurutan (urutan `up`, `down`, `left`, `right`, `pressed`).
-- Saat boot semua tombol dianggap dilepas; tombol yang sudah ditekan saat boot langsung dikirim sebagai `true`.
+- Satu pesan per tombol yang **berubah** (ditekan atau dilepas), bukan periodik. Jika beberapa tombol berubah bersamaan, tiap tombol dikirim sebagai pesan terpisah secara berurutan (urutan `u`, `d`, `l`, `r`, `a`).
+- Saat boot semua tombol dianggap dilepas; tombol yang sudah ditekan saat boot langsung dikirim sebagai `1`.
 - Input di-debounce 20 ms dan dibaca setiap 5 ms.
 - Kalau pengiriman ke controller gagal (timeout 200 ms), tombol itu dicoba lagi dengan status **terbaru**. Tekan-lepas singkat dalam waktu itu bisa terlewat; status akhirnya tetap terkirim.
 
 ### Catatan untuk server
 
-- **Status per tombol bersifat absolut.** Server cukup menyimpan `value` terakhir per `btn`. Pesan duplikat (pengiriman *at-least-once* dari controller) aman diproses ulang karena hasilnya sama.
-- **Jangan deduplikasi hanya dengan `btn` + `session`.** Dalam satu sesi ada banyak pesan dengan `btn` dan `session` yang sama, sehingga deduplikasi seperti itu akan membuang input berikutnya.
-- **`session` berubah = slave reboot.** Reset semua tombol ke `false` di server saat `session` berubah.
-- **Presisi `session` di JavaScript:** nilainya bisa melebihi `Number.MAX_SAFE_INTEGER` (2^53−1). Parse sebagai BigInt/string (misalnya `json-bigint`) jika nilainya perlu dibandingkan secara tepat. Python `json` aman.
+- **Status per tombol bersifat absolut.** Server cukup menyimpan `v` terakhir per (`m`, `b`). Pesan duplikat (pengiriman *at-least-once* dari controller) aman diproses ulang karena hasilnya sama.
+- **Jangan deduplikasi hanya dengan `m` + `b`.** Satu slave mengirim banyak pesan dengan `m` dan `b` yang sama, sehingga deduplikasi seperti itu akan membuang input berikutnya.
+- **Tidak ada `session`:** slave dikenali dari `m`; reboot slave tidak terlihat di payload. Tombol yang ditekan saat reboot lalu dilepas sebelum boot selesai tidak menghasilkan `0`.
 - Urutan pesan dijaga oleh slave → controller → server, jadi pesan yang datang belakangan adalah status terbaru.
 
 ## Wiring

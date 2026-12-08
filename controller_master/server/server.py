@@ -3,10 +3,14 @@
     python server.py                                   # http://0.0.0.0:8080
     python server.py --port 8443 --cert fullchain.pem --key privkey.pem   # HTTPS directly
 
-Endpoint: POST /api/controller/message  body: any JSON object built by the device, e.g.
-    {"sensor":"temperature","value":28.5,"session":1796268600}
+Endpoint: POST /api/controller/message  body: any JSON object built by the device. Button payloads from
+controller_slave are decoded and tracked per slave:
+    {"b":"u","v":1,"m":"AA:BB:CC:DD:EE:FF","t":"d"}
+    b: u/d/l/r joystick, a/b/c/e momentary button   v: 1 pressed, 0 released
+    m: slave MAC                                   t: d digital, a analog
+Other objects (e.g. the controller's {"sensor":"ping",...}) are logged unchanged.
 Every accepted message is printed and appended to messages.jsonl.
-GET / shows the last messages (for a quick check from a browser).
+GET / shows the current button state per slave and the last messages (for a quick check from a browser).
 """
 import argparse
 import json
@@ -20,8 +24,24 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 PATH = "/api/controller/message"
 LOG_FILE = "messages.jsonl"
 
+BUTTONS = {"u": "up", "d": "down", "l": "left", "r": "right", "a": "a", "b": "b", "c": "c", "e": "e"}
+TYPES = {"d": "digital", "a": "analog"}
+
 recent = deque(maxlen=50)
+buttons = {}  # mac -> {button name: last v}
 lock = threading.Lock()
+
+
+def parse_button(msg):
+    """Returns (mac, button name, value, type name) for a valid button payload, else None."""
+    b, v, m, t = msg.get("b"), msg.get("v"), msg.get("m"), msg.get("t")
+    if b not in BUTTONS or t not in TYPES or not isinstance(m, str):
+        return None
+    if isinstance(v, bool) or not isinstance(v, (int, float)):
+        return None
+    if t == "d" and v not in (0, 1):
+        return None
+    return m, BUTTONS[b], v, TYPES[t]
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -44,11 +64,19 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(400, b"need a JSON object")
 
         entry = {"time": datetime.now().isoformat(timespec="milliseconds"), "from": self.client_address[0], "msg": msg}
+        button = parse_button(msg)
         with lock:
             recent.appendleft(entry)
+            if button:
+                mac, name, value, _ = button
+                buttons.setdefault(mac, {})[name] = value
             with open(LOG_FILE, "a", encoding="utf-8") as f:
                 f.write(json.dumps(entry) + "\n")
-        print(f"{entry['time']} {entry['from']:>15}  {json.dumps(msg)}")
+        if button:
+            mac, name, value, kind = button
+            print(f"{entry['time']} {entry['from']:>15}  {mac}  {name}={value} ({kind})")
+        else:
+            print(f"{entry['time']} {entry['from']:>15}  {json.dumps(msg)}")
         self.reply(200, b'{"ok":true}', "application/json")
 
     def do_GET(self):
@@ -63,7 +91,7 @@ class Handler(BaseHTTPRequestHandler):
         if self.path != "/":
             return self.reply(404, b"not found")
         with lock:
-            body = json.dumps(list(recent), indent=2).encode()
+            body = json.dumps({"buttons": buttons, "recent": list(recent)}, indent=2).encode()
         self.reply(200, body, "application/json")
 
     def log_message(self, fmt, *args):

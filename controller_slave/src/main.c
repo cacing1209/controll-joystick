@@ -4,7 +4,7 @@
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
 #include <esp_log.h>
-#include <esp_random.h>
+#include <esp_mac.h>
 
 #include <comon.h>
 #include "spi_link_master.h"
@@ -32,6 +32,8 @@ static const char *TAG = "game";
 static Pins_state inputs[5];
 static const int input_bits[5] = {BTN_UP, BTN_DOWN, BTN_LEFT, BTN_RIGHT, BTN_PRESSED};
 static const char *const input_names[5] = {"up", "down", "left", "right", "pressed"};
+/* Payload codes: u/d/l/r = joystick, a = momentary button (b/c/e reserved for more buttons). */
+static const char *const input_codes[5] = {"u", "d", "l", "r", "a"};
 
 static int read_buttons(void)
 {
@@ -62,8 +64,11 @@ void app_main(void)
     cfg.gpio_ready = 4; /* <- controller IO33 */
     ESP_ERROR_CHECK(spi_link_master_init(&cfg));
 
-    /* New session per boot so the server can tell runs apart. */
-    const int64_t session_id = (int64_t)(((uint64_t)esp_random() << 32) | esp_random()) & INT64_MAX;
+    /* "AA:BB:CC:DD:EE:FF", identifies this slave to the server. */
+    uint8_t mac[6];
+    ESP_ERROR_CHECK(esp_read_mac(mac, ESP_MAC_WIFI_STA));
+    char mac_str[18];
+    snprintf(mac_str, sizeof(mac_str), "%02X:%02X:%02X:%02X:%02X:%02X", mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
 
     int sent = 0; /* last state the server acknowledged; boot assumes all released */
     TickType_t last_tx = xTaskGetTickCount();
@@ -72,7 +77,7 @@ void app_main(void)
         int b = read_buttons();
         if (b != sent)
         {
-            /* One event per changed button, POSTed unchanged: {"btn":"up","value":true,"session":...} */
+            /* One event per changed button, POSTed unchanged: {"b":"u","v":1,"m":"AA:BB:CC:DD:EE:FF","t":"d"} */
             for (int i = 0; i < 5; i++)
             {
                 int bit = input_bits[i];
@@ -80,8 +85,8 @@ void app_main(void)
                     continue;
                 bool on = b & bit;
                 char json[LINK_PAYLOAD_MAX + 1];
-                int len = snprintf(json, sizeof(json), "{\"btn\":\"%s\",\"value\":%s,\"session\":%" PRId64 "}",
-                                   input_names[i], on ? "true" : "false", session_id);
+                int len = snprintf(json, sizeof(json), "{\"b\":\"%s\",\"v\":%d,\"m\":\"%s\",\"t\":\"d\"}",
+                                   input_codes[i], on ? 1 : 0, mac_str);
                 esp_err_t err = spi_link_master_send(json, len, pdMS_TO_TICKS(SEND_TIMEOUT_MS));
                 if (err == ESP_OK)
                 {
