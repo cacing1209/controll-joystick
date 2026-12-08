@@ -57,7 +57,8 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(404, b"not found")
         try:
             length = int(self.headers.get("Content-Length", 0))
-            msg = json.loads(self.rfile.read(length))
+            raw = self.rfile.read(length)
+            msg = json.loads(raw)
         except (ValueError, json.JSONDecodeError):
             return self.reply(400, b"bad json")
         if not isinstance(msg, dict):
@@ -72,11 +73,12 @@ class Handler(BaseHTTPRequestHandler):
                 buttons.setdefault(mac, {})[name] = value
             with open(LOG_FILE, "a", encoding="utf-8") as f:
                 f.write(json.dumps(entry) + "\n")
+        # Body exactly as the controller sent it, then the decoded button event if it is one.
+        line = f"{entry['time']} {entry['from']:>15}  {raw.decode('utf-8', 'replace')}"
         if button:
             mac, name, value, kind = button
-            print(f"{entry['time']} {entry['from']:>15}  {mac}  {name}={value} ({kind})")
-        else:
-            print(f"{entry['time']} {entry['from']:>15}  {json.dumps(msg)}")
+            line += f"  -> {mac} {name}={value} ({kind})"
+        print(line)
         self.reply(200, b'{"ok":true}', "application/json")
 
     def do_GET(self):
