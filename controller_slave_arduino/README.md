@@ -1,6 +1,6 @@
 # Controller slave: game input (ESP32, Arduino)
 
-Versi Arduino dari `../controller_slave` (ESP-IDF). Perilaku, pin, payload JSON, dan protokol SPI sama persis; lihat `../controller_slave/README.md` untuk detail payload, bitmask `value`, dan wiring.
+Versi Arduino dari `../controller_slave` (ESP-IDF). Perilaku, pin, payload JSON (`{"btn":"up","value":true,"session":...}`), dan protokol SPI sama persis; lihat `../controller_slave/README.md` untuk detail payload dan wiring.
 
 ## Perbedaan dengan versi ESP-IDF
 
@@ -27,4 +27,4 @@ Log saat tombol ditekan:
 game: up=1 down=0 left=0 right=0 pressed=1
 ```
 
-`game: send failed: ESP_ERR_TIMEOUT` berarti controller belum memberi READY. Cek kabel READY/GND dan pastikan controller sudah menyala.
+`game: send up failed: ESP_ERR_TIMEOUT` berarti controller belum memberi READY. Cek kabel READY/GND dan pastikan controller sudah menyala.

@@ -19,69 +19,42 @@ Diterima server dari controller:
 POST <CONFIG_CONTROLLER_SERVER_URL>
 Content-Type: application/json
 
-{"sensor":"game","value":17,"session":4611686018427387904}
+{"btn":"up","value":true,"session":4611686018427387904}
 ```
 
 | Field | Tipe JSON | Range | Diisi oleh | Arti |
 |---|---|---|---|---|
-| `sensor` | string | bebas | slave (`SENSOR_NAME` di `src/main.c`) | Identitas device, saat ini `"game"` |
-| `value` | integer | 0–31 | slave | Bitmask status tombol (tabel di bawah) |
+| `btn` | string | `up`, `down`, `left`, `right`, `pressed` | slave | Tombol/arah yang berubah |
+| `value` | boolean | `true` / `false` | slave | `true` = ditekan, `false` = dilepas |
 | `session` | integer | 0 – 9223372036854775807 | slave | Acak, dibuat baru setiap slave boot |
 
-### `value`: bitmask status
-
-Bit bernilai 1 berarti tombol sedang ditekan atau joystick sedang ke arah itu.
-
-| Bit | Nilai | Status | Pin slave |
-|---|---|---|---|
-| 0 | 1 | `up` | GPIO25 |
-| 1 | 2 | `down` | GPIO26 |
-| 2 | 4 | `left` | GPIO27 |
-| 3 | 8 | `right` | GPIO13 |
-| 4 | 16 | `pressed` | GPIO32 |
-
-Bit 5–31 selalu 0.
-
-| `value` | Arti |
+| `btn` | Pin slave |
 |---|---|
-| `0` | semua dilepas |
-| `1` | up |
-| `8` | right |
-| `16` | pressed |
-| `17` | up + pressed |
-| `5` | up + left (diagonal) |
+| `up` | GPIO25 |
+| `down` | GPIO26 |
+| `left` | GPIO27 |
+| `right` | GPIO13 |
+| `pressed` | GPIO32 |
 
-Decode:
+Contoh: up ditekan lalu dilepas menghasilkan dua pesan:
 
-```python
-def decode(value: int) -> dict:
-    return {
-        "up":      bool(value & 1),
-        "down":    bool(value & 2),
-        "left":    bool(value & 4),
-        "right":   bool(value & 8),
-        "pressed": bool(value & 16),
-    }
-```
-
-```js
-const decode = (v) => ({
-  up: !!(v & 1), down: !!(v & 2), left: !!(v & 4), right: !!(v & 8), pressed: !!(v & 16),
-});
+```json
+{"btn":"up","value":true,"session":4611686018427387904}
+{"btn":"up","value":false,"session":4611686018427387904}
 ```
 
 ### Kapan pesan dikirim
 
-- Pesan dikirim **hanya saat status berubah** (edge), bukan secara periodik. Setiap pesan berisi status lengkap kelima tombol, bukan hanya tombol yang berubah.
-- Pesan pertama setelah boot selalu dikirim (status awal, biasanya `value: 0`).
+- Satu pesan per tombol yang **berubah** (ditekan atau dilepas), bukan periodik. Jika beberapa tombol berubah bersamaan, tiap tombol dikirim sebagai pesan terpisah secara berurutan (urutan `up`, `down`, `left`, `right`, `pressed`).
+- Saat boot semua tombol dianggap dilepas; tombol yang sudah ditekan saat boot langsung dikirim sebagai `true`.
 - Input di-debounce 20 ms dan dibaca setiap 5 ms.
-- Kalau pengiriman ke controller gagal (timeout 200 ms), slave mencoba lagi dengan status **terbaru**. Status sementara yang berubah dalam waktu itu bisa terlewat; status akhirnya tetap terkirim.
+- Kalau pengiriman ke controller gagal (timeout 200 ms), tombol itu dicoba lagi dengan status **terbaru**. Tekan-lepas singkat dalam waktu itu bisa terlewat; status akhirnya tetap terkirim.
 
 ### Catatan untuk server
 
-- **Status bersifat absolut.** Server cukup menyimpan `value` terakhir per `sensor`. Pesan duplikat (pengiriman *at-least-once* dari controller) aman diproses ulang karena hasilnya sama.
-- **Jangan deduplikasi hanya dengan `sensor` + `session`.** Dalam satu sesi ada banyak pesan dengan `session` yang sama, sehingga deduplikasi seperti itu akan membuang semua input setelah yang pertama.
-- **`session` berubah = slave reboot.** Reset status game di server saat `session` berubah.
+- **Status per tombol bersifat absolut.** Server cukup menyimpan `value` terakhir per `btn`. Pesan duplikat (pengiriman *at-least-once* dari controller) aman diproses ulang karena hasilnya sama.
+- **Jangan deduplikasi hanya dengan `btn` + `session`.** Dalam satu sesi ada banyak pesan dengan `btn` dan `session` yang sama, sehingga deduplikasi seperti itu akan membuang input berikutnya.
+- **`session` berubah = slave reboot.** Reset semua tombol ke `false` di server saat `session` berubah.
 - **Presisi `session` di JavaScript:** nilainya bisa melebihi `Number.MAX_SAFE_INTEGER` (2^53−1). Parse sebagai BigInt/string (misalnya `json-bigint`) jika nilainya perlu dibandingkan secara tepat. Python `json` aman.
 - Urutan pesan dijaga oleh slave → controller → server, jadi pesan yang datang belakangan adalah status terbaru.
 
@@ -121,7 +94,7 @@ pio run -t upload -t monitor
 Log saat tombol ditekan:
 
 ```
-I game: up=1 down=0 left=0 right=0 pressed=1
+I game: up=1
 ```
 
-`W game: send failed: ESP_ERR_TIMEOUT` berarti controller belum memberi READY. Cek kabel READY/GND dan pastikan controller sudah menyala.
+`W game: send up failed: ESP_ERR_TIMEOUT` berarti controller belum memberi READY. Cek kabel READY/GND dan pastikan controller sudah menyala.
